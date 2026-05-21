@@ -1,0 +1,54 @@
+[package]
+name = "aeron-archive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Rust port of the Aeron archive (recording, replay, replication, mark file, catalog)."
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "archive-tool"
+path = "src/bin/archive_tool.rs"
+
+[[bin]]
+name = "archive-server"
+path = "src/bin/archive_server.rs"
+required-features = ["rusteron-transport"]
+
+# Test helper binary: runs only a `rusteron-media-driver` so the
+# external-driver benchmark can spawn it in a separate process. Not part
+# of the production surface.
+[[bin]]
+name = "aeron-md-runner"
+path = "src/bin/aeron_md_runner.rs"
+required-features = ["rusteron-transport"]
+
+[dependencies]
+aeron-archive-codecs.workspace = true
+crc32fast.workspace = true
+crc32c.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+log.workspace = true
+once_cell.workspace = true
+libc.workspace = true
+rusteron-client = { workspace = true, optional = true }
+rusteron-media-driver = { workspace = true, optional = true }
+env_logger = { version = "0.11", optional = true }
+
+[features]
+default = []
+# Enable the rusteron-client backed transport. Requires JDK + cmake at build time
+# (see plan §4.1). The implementation lives at src/transport/rusteron.rs and is
+# only compiled in when this feature is on so the default cargo test stays fast.
+rusteron-transport = ["dep:rusteron-client", "dep:rusteron-media-driver", "dep:env_logger"]
+
+[dev-dependencies]
+tempfile = "3"

@@ -26,6 +26,15 @@
 #include <vector>
 #include "TestProcessUtils.h"
 
+// Build-time flag: when defined, swap the Java ArchivingMediaDriver
+// for the Rust archive-server binary. The CMake fragment at
+// `CMakeLists.rust.txt` sets `USE_RUST_ARCHIVE=1` for tests that opt
+// in; the rest of the test code is unchanged.
+#ifdef USE_RUST_ARCHIVE
+#include "TestRustArchive.h"
+using TestArchive = TestRustArchive;
+#else
+
 class TestArchive
 {
 public:
@@ -227,5 +236,7 @@ private:
     pid_t m_pid = 0;
     bool m_deleteDirOnTearDown = true;
 };
+
+#endif // USE_RUST_ARCHIVE branch (else)
 
 #endif //AERON_TESTARCHIVE_H

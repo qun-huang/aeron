@@ -1,0 +1,107 @@
+name: Rust port CI
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - 'release/**'
+      - native-aeron-archive
+    paths:
+      - 'aeron-archive/src/main/rust/**'
+      - 'aeron-archive/src/test/rust/**'
+      - 'aeron-archive/src/test/c/CMakeLists.rust.txt'
+      - 'aeron-archive/src/test/c/TestRustArchive.h'
+      - '.github/workflows/ci-rust.yml'
+  pull_request:
+    types: [opened, synchronize]
+    branches:
+      - master
+      - 'release/**'
+    paths:
+      - 'aeron-archive/src/main/rust/**'
+      - 'aeron-archive/src/test/rust/**'
+      - '.github/workflows/ci-rust.yml'
+
+concurrency:
+  group: ci-rust-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust-port:
+    name: cargo fmt + clippy + test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ['ubuntu-24.04']
+    defaults:
+      run:
+        working-directory: aeron-archive/src/main/rust
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry + target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            aeron-archive/src/main/rust/target
+          key: rust-port-${{ runner.os }}-${{ hashFiles('aeron-archive/src/main/rust/Cargo.lock') }}
+          restore-keys: |
+            rust-port-${{ runner.os }}-
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy -D warnings (no transport features)
+        # Lint the no-transport build first to catch generic
+        # regressions cheaply.
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo clippy -D warnings (rusteron-transport)
+        run: |
+          cargo clippy --workspace --all-targets \
+            --features aeron-archive/rusteron-transport -- -D warnings
+
+      - name: cargo test (default — unit + integration, no live driver)
+        run: |
+          cargo test --workspace \
+            --features aeron-archive/rusteron-transport
+
+      - name: cargo test (release — same)
+        run: |
+          cargo test --release --workspace \
+            --features aeron-archive/rusteron-transport
+
+      # The ignored system tests spawn aeronmd / archive-server / Java
+      # clients and need quite a bit of /tmp space. We run them on a
+      # dedicated `low-cadence` workflow rather than per-PR — see
+      # `.github/workflows/ci-low-cadence.yml`. Per-PR CI sticks to
+      # the fast, hermetic 200+ test default suite.
+
+      - name: Build production binaries
+        run: |
+          cargo build --release --workspace \
+            --features aeron-archive/rusteron-transport \
+            --bin archive-server \
+            --bin archive-tool \
+            --bin aeron-md-runner

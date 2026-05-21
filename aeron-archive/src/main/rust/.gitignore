@@ -1,0 +1,14 @@
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Java bytecode produced by the Java interop test rig — sources
+# are committed alongside; binaries are regenerated at test time.
+*.class
+
+# Override the top-level .gitignore's `bin/` (which targets Java
+# build artefacts) so the Rust port's `src/bin/` source dir IS
+# tracked. Without this exception, every Rust binary's source file
+# would be silently dropped from commits.
+!**/src/bin/
+!**/src/bin/**

@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "aeron-archive-codecs",
+    "aeron-archive",
+]
+
+[workspace.package]
+version = "1.51.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+authors = ["Aeron contributors"]
+repository = "https://github.com/aeron-io/aeron"
+description = "Rust port of the Aeron archive."
+
+[workspace.dependencies]
+aeron-archive-codecs = { path = "aeron-archive-codecs", version = "1.51.0" }
+crc32fast = "1.4"
+crc32c = "0.6"
+memmap2 = "0.9"
+parking_lot = "0.12"
+thiserror = "2"
+log = "0.4"
+once_cell = "1"
+libc = "0.2"
+rusteron-client = { version = "0.1.163", features = ["static"], default-features = false }
+rusteron-media-driver = { version = "0.1.163", features = ["static"], default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = true

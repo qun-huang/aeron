@@ -73,3 +73,21 @@ if (AERON_SYSTEM_TESTS)
         ${AERON_TEST_SUPPORT_C_PATH}/aeron_data_in_range_loss_generator.c)
     aeron_c_archive_system_test(aeron_archive_test client/aeron_archive_test.cpp)
 endif ()
+
+# Rust archive variants of the system tests. Wire each test a second
+# time with USE_RUST_ARCHIVE=1 so they spawn the Rust archive-server
+# binary instead of ArchivingMediaDriver. Opt in via
+#   cmake -DAERON_BUILD_RUST_ARCHIVE_TESTS=ON \
+#         -DAERON_ARCHIVE_RUST_BIN=$PWD/aeron-archive/src/main/rust/target/release/archive-server
+if (AERON_SYSTEM_TESTS AND AERON_BUILD_RUST_ARCHIVE_TESTS)
+    include(${CMAKE_CURRENT_LIST_DIR}/CMakeLists.rust.txt)
+    aeron_c_archive_rust_system_test(
+        aeron_archive_async_client_test_rust
+        client/aeron_archive_async_client_test.cpp)
+    aeron_c_archive_rust_system_test(
+        aeron_archive_persistent_subscription_test_rust
+        client/aeron_archive_persistent_subscription_test.cpp)
+    aeron_c_archive_rust_system_test(
+        aeron_archive_test_rust
+        client/aeron_archive_test.cpp)
+endif ()

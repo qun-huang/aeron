@@ -1,0 +1,44 @@
+#
+# CMakeLists fragment that wires the existing C test suite at
+# aeron-archive/src/test/c/ to the Rust archive-server binary instead of the
+# Java ArchivingMediaDriver.
+#
+# Use:
+#   include(${CMAKE_CURRENT_LIST_DIR}/CMakeLists.rust.txt)
+# from the top-level CMakeLists.txt right after the existing
+# `aeron-archive/src/test/c/CMakeLists.txt` is processed, then add the
+# tests with `aeron_c_archive_rust_system_test(...)` instead of
+# `aeron_c_archive_system_test(...)`.
+#
+# Or invoke CMake with:
+#   cmake -DUSE_RUST_ARCHIVE=ON \
+#         -DAERON_ARCHIVE_RUST_BIN=$PWD/aeron-archive/src/main/rust/target/release/archive-server
+# and the existing system tests will pick up the Rust binary via TestRustArchive.h.
+#
+
+if (NOT DEFINED AERON_ARCHIVE_RUST_BIN)
+    set(AERON_ARCHIVE_RUST_BIN
+        "${CMAKE_SOURCE_DIR}/aeron-archive/src/main/rust/target/release/archive-server"
+        CACHE FILEPATH "Path to the Rust archive-server binary built by `cargo build --release --features rusteron-transport`")
+endif ()
+
+add_definitions(-DAERON_ARCHIVE_RUST_BIN="${AERON_ARCHIVE_RUST_BIN}")
+
+# Ensure the Rust binary is built before the test suite runs.
+add_custom_target(aeron_archive_rust_server ALL
+    COMMAND ${CMAKE_COMMAND} -E echo "Using Rust archive-server at ${AERON_ARCHIVE_RUST_BIN}"
+    BYPRODUCTS ${AERON_ARCHIVE_RUST_BIN})
+
+function(aeron_c_archive_rust_system_test name file)
+    add_executable(${name} ${TEST_HEADERS} ${file})
+    add_dependencies(${name} gmock aeron_archive_c_client aeron_archive_rust_server)
+    target_compile_definitions(${name} PRIVATE USE_RUST_ARCHIVE=1)
+    target_include_directories(${name} PUBLIC ${AERON_C_ARCHIVE_SOURCE_PATH})
+    target_include_directories(${name} PUBLIC ${ARCHIVE_C_CODEC_TARGET_DIR})
+    target_include_directories(${name} PUBLIC ${AERON_TEST_SUPPORT_C_PATH})
+    target_include_directories(${name} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(${name} aeron aeron_driver aeron_archive_c_client gmock_main ${CMAKE_THREAD_LIBS_INIT})
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+    set_tests_properties(${name} PROPERTIES RUN_SERIAL TRUE)
+endfunction()

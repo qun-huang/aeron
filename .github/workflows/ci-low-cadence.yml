@@ -409,3 +409,61 @@ jobs:
         with:
           name: crash-logs-cpp-sanitize-clang-${{ matrix.version }}
           path: ${{ steps.copy_test_logs.outputs.file }}
+
+  rust-archive-slow-tests:
+    name: Rust archive slow tests + soak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: aeron-archive/src/main/rust
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache cargo registry + target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            aeron-archive/src/main/rust/target
+          key: rust-port-slow-${{ runner.os }}-${{ hashFiles('aeron-archive/src/main/rust/Cargo.lock') }}
+          restore-keys: |
+            rust-port-slow-${{ runner.os }}-
+      # Ignored system tests: spawn aeronmd / archive-server in-process.
+      # `--test-threads=1` keeps the embedded driver / port allocations
+      # serial across tests.
+      - name: Run ignored system tests (release)
+        env:
+          RUST_BACKTRACE: '1'
+        run: |
+          cargo test --release --workspace \
+            --features aeron-archive/rusteron-transport \
+            -- --ignored --test-threads=1
+      # Bounded soak that fits inside a GitHub-hosted runner's /tmp
+      # (~14 GiB). Project: 600 s × 5000 msg/s × 4128 B frame
+      # ≈ 11.5 GiB + 2 GiB safety = ~13.5 GiB; under the limit.
+      # The full pre-EEP-rollout soak is operator-driven (see
+      # PERFORMANCE_ENVELOPE.md); this is the per-commit confidence
+      # gate.
+      - name: 10-minute soak (~12 GiB through publication)
+        env:
+          AERON_ARCHIVE_SOAK_SECS: '600'
+          AERON_ARCHIVE_SOAK_RATE: '5000'
+          AERON_ARCHIVE_SOAK_MSG_SIZE: '4096'
+          AERON_ARCHIVE_COUNTERS_LOG_INTERVAL_SECS: '60'
+        run: |
+          cargo test --release --features aeron-archive/rusteron-transport \
+            --test system_archive_soak -- --ignored --nocapture
+      - name: 5-minute replay-soak (StartReplay/StopReplay churn)
+        env:
+          AERON_ARCHIVE_REPLAY_SOAK_SECS: '300'
+        run: |
+          cargo test --release --features aeron-archive/rusteron-transport \
+            --test system_archive_soak_replay -- --ignored --nocapture
