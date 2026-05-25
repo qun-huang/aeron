@@ -1,0 +1,4 @@
+# Compiled Java bytecode produced by `javac` from the .java helpers
+# next to this file. Regenerated on demand by each test invocation
+# / by CI's build step. Do not commit.
+*.class
