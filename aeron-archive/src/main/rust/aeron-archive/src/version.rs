@@ -39,6 +39,24 @@ pub const PATCH_VERSION: u8 = 0;
 /// Combined semantic version stored on disk.
 pub const SEMANTIC_VERSION: i32 = compose(MAJOR_VERSION, MINOR_VERSION, PATCH_VERSION);
 
+/// Wire-protocol semantic version negotiated on Connect. Must match
+/// `io.aeron.archive.client.AeronArchive.Configuration.PROTOCOL_*_VERSION`
+/// (currently 1.12.0). Java archive enforces `major == 1` on the
+/// connecting client's reported version and rejects mismatches.
+/// This is distinct from:
+///   * `SEMANTIC_VERSION` — the on-disk archive format version
+///     (3.1.0), embedded in the mark file and catalog header.
+///   * `aeron_archive_codecs::SCHEMA_VERSION` — the SBE schema
+///     evolution counter (13), set in every message header.
+pub const PROTOCOL_MAJOR_VERSION: u8 = 1;
+pub const PROTOCOL_MINOR_VERSION: u8 = 12;
+pub const PROTOCOL_PATCH_VERSION: u8 = 0;
+pub const PROTOCOL_SEMANTIC_VERSION: i32 = compose(
+    PROTOCOL_MAJOR_VERSION,
+    PROTOCOL_MINOR_VERSION,
+    PROTOCOL_PATCH_VERSION,
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

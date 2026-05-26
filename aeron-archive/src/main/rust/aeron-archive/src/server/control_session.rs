@@ -119,7 +119,14 @@ impl<P: RecordingEventsPublication, A: Authenticator> ControlSession<P, A> {
                     self.control_session_id,
                     self.correlation_id,
                     self.control_session_id,
-                    aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    // Report the WIRE PROTOCOL version (1.12.0),
+                    // not the SBE schema version. Java's AsyncConnect
+                    // reads this and decides whether to send a
+                    // follow-up ArchiveIdRequest (does so iff
+                    // version >= 1.11.0). Reporting 13 here makes
+                    // Java think we're an ancient (0.0.13) archive
+                    // and replication breaks downstream.
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
                 )?;
                 self.state = ControlSessionState::Active;
             }
@@ -128,7 +135,7 @@ impl<P: RecordingEventsPublication, A: Authenticator> ControlSession<P, A> {
                 self.proxy.send_challenge(
                     self.control_session_id,
                     self.correlation_id,
-                    aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
                     &encoded_challenge,
                 )?;
             }
@@ -163,7 +170,14 @@ impl<P: RecordingEventsPublication, A: Authenticator> ControlSession<P, A> {
                     self.control_session_id,
                     self.correlation_id,
                     self.control_session_id,
-                    aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    // Report the WIRE PROTOCOL version (1.12.0),
+                    // not the SBE schema version. Java's AsyncConnect
+                    // reads this and decides whether to send a
+                    // follow-up ArchiveIdRequest (does so iff
+                    // version >= 1.11.0). Reporting 13 here makes
+                    // Java think we're an ancient (0.0.13) archive
+                    // and replication breaks downstream.
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
                 )?;
             }
             AuthResult::Challenge { .. } => {

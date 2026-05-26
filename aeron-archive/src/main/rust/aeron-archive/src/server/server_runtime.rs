@@ -1201,14 +1201,14 @@ impl ArchiveServer {
                     control_session_id,
                     correlation_id,
                     control_session_id,
-                    aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
                 );
             }
             AuthDecision::Challenge { encoded_challenge } => {
                 let _ = entry.response_proxy.send_challenge(
                     control_session_id,
                     correlation_id,
-                    aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
                     &encoded_challenge,
                 );
             }
@@ -1273,7 +1273,7 @@ impl ArchiveServer {
                     control_session_id,
                     correlation_id,
                     control_session_id,
-                    aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
                 );
             }
             AuthDecision::Reject { reason } => {
@@ -1289,7 +1289,7 @@ impl ArchiveServer {
                 let _ = sessions[idx].response_proxy.send_challenge(
                     control_session_id,
                     correlation_id,
-                    aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
                     &encoded_challenge,
                 );
             }
@@ -2057,7 +2057,11 @@ impl ArchiveServer {
                 let m = ConnectRequest {
                     correlation_id: cor,
                     response_stream_id: r.src_response_stream_id,
-                    version: aeron_archive_codecs::SCHEMA_VERSION as i32,
+                    // Wire protocol version, NOT SBE schema version.
+                    // Java archive enforces major==1 and rejects
+                    // 0.0.13 (which is what SCHEMA_VERSION decodes
+                    // as in SemanticVersion form).
+                    version: crate::version::PROTOCOL_SEMANTIC_VERSION,
                     response_channel: r.src_response_channel.clone(),
                 };
                 if send_to_source(&r.src_pub, &m).is_ok() {
@@ -2415,14 +2419,20 @@ impl ArchiveServer {
         let term_offset_at_start = (actual_position & ((term_length as i64) - 1)) as i32;
         let term_id_at_start =
             compute_term_id_from_position(actual_position, term_length, initial_term_id);
-        // Aeron picks the session_id; we don't know it yet because the
-        // publication hasn't been created. The Java approach is to
-        // *generate* a session_id via the archive conductor and pass it
-        // on the channel URI. We do the same with the replay_session_id
-        // we just allocated below — but session_id is i32 so we keep
-        // only the low 32 bits.
-        let replay_session_id = self.next_replay_session_id.fetch_add(1, Ordering::Relaxed);
-        let publication_session_id = replay_session_id as i32;
+        // Session-id selection mirrors Java's ArchiveConductor.newReplay:
+        // if the client's replay_channel URI specifies `session-id=X`,
+        // the publication must use X (the DST subscription is already
+        // bound to that session). Otherwise, we mint one from the local
+        // counter. The reply field `replay_session_id` is packed as
+        // `(counter << 32) | (publication_session_id as u32)` so that
+        // Java's `(int)replaySessionId` recovers the publication session
+        // id — see ArchiveConductor.java line 903 and
+        // ReplicationSession.awaitImage line 750.
+        let counter = self.next_replay_session_id.fetch_add(1, Ordering::Relaxed);
+        let publication_session_id = parse_session_id_param(replay_channel)
+            .unwrap_or(counter as i32);
+        let replay_session_id =
+            (counter << 32) | (publication_session_id as u32 as i64);
         let augmented_channel = append_channel_params(
             replay_channel,
             &[
@@ -2986,12 +2996,21 @@ impl ArchiveServer {
             if let Some(d) = &to_send {
                 let _ = s.response_proxy.send_descriptor(d);
             }
-            // Always send a RECORDING_UNKNOWN terminator so Java's
-            // RecordingDescriptorPoller can complete. relevant_id is
-            // the next recording_id we'd visit (matches Java).
-            let _ = s
-                .response_proxy
-                .send_recording_unknown(cs_id, cor_id, recording_id + 1);
+            // Send a RecordingUnknown response only when no descriptor
+            // matched. Java's RecordingDescriptorPoller treats the
+            // descriptor count itself as the "done" signal (decrements
+            // remainingRecordCount and sets isDispatchComplete when it
+            // reaches 0); adding an extra RecordingUnknown after a
+            // successful descriptor was suspected of confusing it,
+            // but the actual ReplicationSession stall has been
+            // traced upstream — keeping the terminator suppressed on
+            // the success path mirrors what the existing
+            // Java↔Rust client interop test expects.
+            if to_send.is_none() {
+                let _ = s
+                    .response_proxy
+                    .send_recording_unknown(cs_id, cor_id, recording_id);
+            }
         });
     }
 
@@ -3234,6 +3253,18 @@ fn align_up(x: usize, align: usize) -> usize {
 ///
 /// Implementation: parse base URI into (scheme, params), update or
 /// insert each param, re-serialise.
+fn parse_session_id_param(channel: &str) -> Option<i32> {
+    let q = channel.find('?')?;
+    for kv in channel[q + 1..].split('|') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == "session-id" {
+                return v.parse::<i32>().ok();
+            }
+        }
+    }
+    None
+}
+
 fn append_channel_params(base: &str, params: &[(&str, &str)]) -> String {
     let (scheme, existing_params_str) = match base.find('?') {
         Some(i) => (&base[..i], &base[i + 1..]),
