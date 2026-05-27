@@ -78,7 +78,7 @@ fn await_response(
 ) -> (ControlResponseCode, i64) {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        poller.poll(fs, 16);
+        poller.poll(fs, 1);
         if let Some(ControlResponseEvent::Response(r)) = poller.last_event() {
             if r.correlation_id == cor_id {
                 return (r.code, r.relevant_id);
@@ -204,7 +204,7 @@ impl ArchiveClient {
         let start = Instant::now();
         let mut cs_id = -1i64;
         while start.elapsed() < Duration::from_secs(5) {
-            poller.poll(&fs, 16);
+            poller.poll(&fs, 1);
             if let Some(ControlResponseEvent::Response(r)) = poller.last_event() {
                 if r.correlation_id == cid && r.code == ControlResponseCode::Ok {
                     cs_id = r.relevant_id;

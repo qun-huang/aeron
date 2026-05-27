@@ -161,7 +161,7 @@ fn await_response_for(
 ) -> (ControlResponseCode, i64, String) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(5) {
-        poller.poll(fs, 16);
+        poller.poll(fs, 1);
         if let Some(ControlResponseEvent::Response(r)) = poller.last_event() {
             if r.correlation_id == cor_id {
                 return (r.code, r.relevant_id, r.error_message.clone());

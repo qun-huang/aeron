@@ -94,15 +94,21 @@ fn await_response(
     cor_id: i64,
     timeout: Duration,
 ) -> (ControlResponseCode, i64) {
+    // Poll one fragment at a time: `ControlResponsePoller::last_event`
+    // only stores the most recent event, so a higher-limit poll under
+    // bursty traffic (START/STOP/REPLICATE signals + OK responses
+    // interleaved) would drop our match.
     let start = Instant::now();
     while start.elapsed() < timeout {
-        poller.poll(fs, 16);
+        let consumed = poller.poll(fs, 1);
         if let Some(ControlResponseEvent::Response(r)) = poller.last_event() {
             if r.correlation_id == cor_id {
                 return (r.code, r.relevant_id);
             }
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if consumed == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     panic!("timeout for cor_id={}", cor_id);
 }
@@ -118,13 +124,15 @@ fn await_response_opt(
 ) -> Option<(ControlResponseCode, i64)> {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        poller.poll(fs, 16);
+        let consumed = poller.poll(fs, 1);
         if let Some(ControlResponseEvent::Response(r)) = poller.last_event() {
             if r.correlation_id == cor_id {
                 return Some((r.code, r.relevant_id));
             }
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if consumed == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     None
 }
@@ -486,12 +494,11 @@ fn skips() -> bool {
     false
 }
 
-#[test]
-#[ignore = "spawns Java dst archive + Rust src archive; replicates Rust → Java"]
-fn rust_src_replicates_to_java_dst() {
-    if skips() {
-        return;
-    }
+/// Returns `(pub_pos, dst_stop_pos)` after a Rust src → Java dst
+/// replication. `bound` controls the `stop_position` in the
+/// `Replicate2` request: `None` = NULL_VALUE (replicate everything
+/// the source currently has); `Some(N)` = stop at byte N.
+fn run_r2j(target_msgs: usize, bound: Option<i64>) -> (i64, i64) {
     let now = Aeron::epoch_clock();
     let aeron_dir = format!("/tmp/aeron-archive-replr2j-{}", now);
 
@@ -610,9 +617,11 @@ fn rust_src_replicates_to_java_dst() {
         &src_aeron_clone,
         data_channel,
         data_stream,
-        512,
+        target_msgs,
     );
-    println!("repl r2j: src recorded {} bytes", pub_pos);
+    println!("repl r2j: src recorded {} bytes (bound={:?})", pub_pos, bound);
+
+    let catchup_target = bound.unwrap_or(pub_pos);
 
     // ---- Send Replicate2 to Java dst, pointing at Rust src. ----
     let resp_b = format!("aeron:udp?endpoint=localhost:{}", pick_port());
@@ -625,7 +634,7 @@ fn rust_src_replicates_to_java_dst() {
             correlation_id: cor,
             src_recording_id: 0,
             dst_recording_id: aeron_archive::error::NULL_VALUE,
-            stop_position: aeron_archive::error::NULL_VALUE,
+            stop_position: bound.unwrap_or(aeron_archive::error::NULL_VALUE),
             channel_tag_id: aeron_archive::error::NULL_VALUE,
             subscription_tag_id: aeron_archive::error::NULL_VALUE,
             src_control_stream_id: 10,
@@ -708,14 +717,14 @@ fn rust_src_replicates_to_java_dst() {
                 ) {
                     if code2 == ControlResponseCode::Ok && sp != null_position {
                         dst_pos = sp;
-                        if dst_pos >= pub_pos {
+                        if dst_pos >= catchup_target {
                             break;
                         }
                     }
                 }
             } else {
                 dst_pos = p;
-                if dst_pos >= pub_pos {
+                if dst_pos >= catchup_target {
                     break;
                 }
             }
@@ -723,14 +732,15 @@ fn rust_src_replicates_to_java_dst() {
         std::thread::sleep(Duration::from_millis(100));
     }
     println!(
-        "repl r2j: catchup result pub={} dst={} delta={}",
-        pub_pos,
-        dst_pos,
-        pub_pos - dst_pos
+        "repl r2j: catchup result pub={} dst={} target={}",
+        pub_pos, dst_pos, catchup_target
     );
-    if dst_pos < pub_pos {
+    if dst_pos < catchup_target {
         dump_java_log(&aeron_dir);
-        panic!("Java dst failed to catch up replicating from Rust src");
+        panic!(
+            "Java dst failed to catch up replicating from Rust src: dst={} target={}",
+            dst_pos, catchup_target
+        );
     }
 
     drop(client_src);
@@ -745,23 +755,69 @@ fn rust_src_replicates_to_java_dst() {
     let _ = std::fs::remove_dir_all(&dst_archive_dir);
     let _ = std::fs::remove_dir_all(&src_mark_dir);
     let _ = std::fs::remove_dir_all(&aeron_dir);
+    (pub_pos, dst_pos)
 }
 
 #[test]
-#[ignore = "spawns Java src archive + Rust dst archive; replicates Java → Rust"]
-fn java_src_replicates_to_rust_dst() {
+#[ignore = "spawns Java dst archive + Rust src archive; replicates Rust → Java"]
+fn rust_src_replicates_to_java_dst() {
     if skips() {
         return;
     }
-    let producer_class = format!("{}/JavaArchiveProducer.class", JAVA_TEST_CLASS_DIR);
-    if !std::path::Path::new(&producer_class).exists() {
-        eprintln!(
-            "SKIP: JavaArchiveProducer.class missing — compile first \
-             (`javac -cp {} {}/JavaArchiveProducer.java`)",
-            AERON_ALL_JAR, JAVA_TEST_CLASS_DIR
-        );
+    let (pub_pos, dst_stop_pos) = run_r2j(512, None);
+    assert!(
+        dst_stop_pos >= pub_pos,
+        "R2J unbounded: dst_stop_pos={} pub_pos={}",
+        dst_stop_pos,
+        pub_pos
+    );
+}
+
+/// Rust src → Java dst with a bounded `stop_position`. Verifies
+/// Java DST's `ReplicationSession.replicate()` honours the
+/// `dstStopPosition` branch when driven against a Rust source's
+/// replay publication: i.e. Java DST stops the replay + recording
+/// at the requested byte rather than running to source end.
+#[test]
+#[ignore = "spawns Java dst archive + Rust src archive; bounded replication"]
+fn rust_src_replicates_to_java_dst_bounded() {
+    if skips() {
         return;
     }
+    // Publish ~10 MiB; bound to ~4 MiB. The 1 MiB term length used by
+    // record_and_stop_via_rust means the bound aligns on a term
+    // boundary, giving Java's recording session a clean stop.
+    let bound: i64 = 4 * 1024 * 1024;
+    let target_msgs = 10 * 1024; // 10 MiB of 1 KiB messages
+    let (pub_pos, dst_stop_pos) = run_r2j(target_msgs, Some(bound));
+    assert!(
+        dst_stop_pos >= bound,
+        "R2J bounded: dst_stop_pos={} bound={} pub_pos={}",
+        dst_stop_pos,
+        bound,
+        pub_pos
+    );
+    let one_term: i64 = 1024 * 1024;
+    assert!(
+        dst_stop_pos - bound < one_term,
+        "R2J bounded overran: dst_stop_pos={} bound={} overran by {}",
+        dst_stop_pos,
+        bound,
+        dst_stop_pos - bound
+    );
+    assert!(
+        pub_pos >= bound,
+        "R2J bounded sanity: published less than the bound (pub_pos={} bound={})",
+        pub_pos,
+        bound
+    );
+}
+
+/// Returns `(producer_bytes_estimate, rust_dst_stop_pos)` after a
+/// Java src → Rust dst replication. `bound` selects the
+/// `stop_position` in `Replicate2`. `producer_msg_count` is the
+/// 1 KiB-message count for `JavaArchiveProducer`.
+fn run_j2r(producer_msg_count: usize, bound: Option<i64>) -> (i64, i64) {
     let now = Aeron::epoch_clock();
     let aeron_dir = format!("/tmp/aeron-archive-replj2r-{}", now);
 
@@ -868,7 +924,7 @@ fn java_src_replicates_to_rust_dst() {
         &src_response_channel,
         &data_channel,
         data_stream,
-        512,
+        producer_msg_count,
     );
 
     // ---- Tell Rust dst to replicate from Java src. ----
@@ -882,7 +938,7 @@ fn java_src_replicates_to_rust_dst() {
             correlation_id: cor,
             src_recording_id: 0,
             dst_recording_id: aeron_archive::error::NULL_VALUE,
-            stop_position: aeron_archive::error::NULL_VALUE,
+            stop_position: bound.unwrap_or(aeron_archive::error::NULL_VALUE),
             channel_tag_id: aeron_archive::error::NULL_VALUE,
             subscription_tag_id: aeron_archive::error::NULL_VALUE,
             src_control_stream_id: 10,
@@ -912,11 +968,14 @@ fn java_src_replicates_to_rust_dst() {
         replication_id
     );
 
-    // Java producer published 512 × 1024 B = 524288 B; the actual
-    // recorded position will be slightly higher due to frame
-    // headers. Wait for Rust dst's recording_id 0 to reach some
-    // non-trivial amount, treating "got fragments" as success.
-    let expected_min: i64 = 524288;
+    // Each 1 KiB message becomes a frame with header overhead, so the
+    // recorded position exceeds payload bytes. The unbounded target is
+    // (msg_count × 1024) + slack; the bounded target is the user
+    // bound. We also fall back to the catalog's StopPosition once
+    // RecordingPosition returns -1 (recording session closed after
+    // a bounded replication finishes).
+    let null_position: i64 = -1;
+    let catchup_target: i64 = bound.unwrap_or((producer_msg_count as i64) * 1024);
     let mut dst_pos: i64 = 0;
     let catchup = Instant::now();
     while catchup.elapsed() < Duration::from_secs(60) {
@@ -938,27 +997,48 @@ fn java_src_replicates_to_rust_dst() {
         ) {
             Some(r) => r,
             None => {
-                // Transient: response went missing under load. Slow
-                // down and try again.
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
         };
         if code == ControlResponseCode::Ok {
-            dst_pos = p;
-            if dst_pos >= expected_min {
-                break;
+            if p == null_position {
+                // Bounded replication ended; consult catalog.
+                let cid2 = client_dst.next_cid();
+                offer(
+                    &client_dst.cp,
+                    &StopPositionRequest {
+                        control_session_id: client_dst.cs_id,
+                        correlation_id: cid2,
+                        recording_id: 0,
+                    },
+                    "dst stop_position",
+                );
+                if let Some((code2, sp)) = await_response_opt(
+                    &mut client_dst.poller,
+                    &client_dst.fs,
+                    cid2,
+                    Duration::from_secs(5),
+                ) {
+                    if code2 == ControlResponseCode::Ok && sp != null_position {
+                        dst_pos = sp;
+                        if dst_pos >= catchup_target {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                dst_pos = p;
+                if dst_pos >= catchup_target {
+                    break;
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(100));
     }
     println!(
-        "repl j2r: catchup result dst_pos={} (expected >= {})",
-        dst_pos, expected_min
-    );
-    assert!(
-        dst_pos >= expected_min,
-        "Rust dst failed to replicate from Java src"
+        "repl j2r: catchup result dst_pos={} target={} bound={:?}",
+        dst_pos, catchup_target, bound
     );
 
     drop(client_dst);
@@ -972,4 +1052,70 @@ fn java_src_replicates_to_rust_dst() {
     let _ = std::fs::remove_dir_all(&src_archive_dir);
     let _ = std::fs::remove_dir_all(&dst_mark_dir);
     let _ = std::fs::remove_dir_all(&aeron_dir);
+    (catchup_target, dst_pos)
+}
+
+#[test]
+#[ignore = "spawns Java src archive + Rust dst archive; replicates Java → Rust"]
+fn java_src_replicates_to_rust_dst() {
+    if skips() {
+        return;
+    }
+    let producer_class = format!("{}/JavaArchiveProducer.class", JAVA_TEST_CLASS_DIR);
+    if !std::path::Path::new(&producer_class).exists() {
+        eprintln!(
+            "SKIP: JavaArchiveProducer.class missing — compile first \
+             (`javac -cp {} {}/JavaArchiveProducer.java`)",
+            AERON_ALL_JAR, JAVA_TEST_CLASS_DIR
+        );
+        return;
+    }
+    let (target, dst_pos) = run_j2r(512, None);
+    assert!(
+        dst_pos >= target,
+        "J2R unbounded: dst_pos={} target={}",
+        dst_pos,
+        target
+    );
+}
+
+/// Java src → Rust dst with a bounded `stop_position`. Exercises
+/// Rust DST's bounded-replay-length code: Rust DST must send a
+/// `ReplayRequest` to Java SRC asking for `length = stop_position`
+/// rather than `i64::MAX`, otherwise Java SRC replays past the
+/// bound and the Rust recording subscription overshoots.
+#[test]
+#[ignore = "spawns Java src archive + Rust dst archive; bounded replication"]
+fn java_src_replicates_to_rust_dst_bounded() {
+    if skips() {
+        return;
+    }
+    let producer_class = format!("{}/JavaArchiveProducer.class", JAVA_TEST_CLASS_DIR);
+    if !std::path::Path::new(&producer_class).exists() {
+        eprintln!(
+            "SKIP: JavaArchiveProducer.class missing — compile first \
+             (`javac -cp {} {}/JavaArchiveProducer.java`)",
+            AERON_ALL_JAR, JAVA_TEST_CLASS_DIR
+        );
+        return;
+    }
+    // Publish ~10 MiB through Java producer; bound replication at
+    // ~4 MiB. The 1 MiB term length keeps frame alignment clean.
+    let bound: i64 = 4 * 1024 * 1024;
+    let producer_msgs = 10 * 1024; // 10 MiB
+    let (_target, dst_pos) = run_j2r(producer_msgs, Some(bound));
+    assert!(
+        dst_pos >= bound,
+        "J2R bounded: dst_pos={} bound={}",
+        dst_pos,
+        bound
+    );
+    let one_term: i64 = 1024 * 1024;
+    assert!(
+        dst_pos - bound < one_term,
+        "J2R bounded overran: dst_pos={} bound={} overran by {}",
+        dst_pos,
+        bound,
+        dst_pos - bound
+    );
 }

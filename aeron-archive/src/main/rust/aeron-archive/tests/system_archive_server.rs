@@ -190,7 +190,7 @@ fn rust_client_drives_rust_archive_server_subprocess() {
     let mut control_session_id: Option<i64> = None;
     let recv_start = Instant::now();
     while recv_start.elapsed() < Duration::from_secs(5) {
-        poller.poll(&fs, 16);
+        poller.poll(&fs, 1);
         if let Some(ControlResponseEvent::Response(r)) = poller.last_event() {
             if r.correlation_id == 1
                 && r.code == aeron_archive_codecs::messages::ControlResponseCode::Ok

@@ -804,6 +804,17 @@ impl Catalog {
                 self.read_at_i64(body_off + RecordingDescriptor::RECORDING_ID_OFFSET)?;
             let state =
                 self.read_at_i32(offset as usize + RecordingDescriptorHeader::STATE_OFFSET)?;
+            // Defensive scan-stop: a torn / half-written descriptor body
+            // routinely reads as zeros, which decode as recording_id=0 —
+            // less than any previously-indexed id. Treat that as the
+            // tail of the catalog so the prior entries stay readable
+            // rather than failing the whole open with
+            // `NonMonotonicRecordingId`. This mirrors `frame_length < 0`:
+            // a corrupt mid-descriptor stops the scan but does not
+            // discard what came before.
+            if last_recording_id >= 0 && recording_id <= last_recording_id {
+                break;
+            }
             if state == RecordingState::Valid.value() {
                 self.index.add(recording_id, offset as i64)?;
             }

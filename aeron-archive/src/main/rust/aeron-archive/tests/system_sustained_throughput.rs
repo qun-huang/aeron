@@ -138,7 +138,7 @@ fn await_response(
 ) -> (ControlResponseCode, i64) {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        poller.poll(fs, 16);
+        poller.poll(fs, 1);
         if let Some(ControlResponseEvent::Response(r)) = poller.last_event() {
             if r.correlation_id == cor_id {
                 return (r.code, r.relevant_id);

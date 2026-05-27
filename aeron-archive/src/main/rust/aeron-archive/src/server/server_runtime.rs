@@ -118,6 +118,13 @@ struct ImageRecording {
 struct RecordingState {
     /// Subscription id we returned to the client (relevantId in OK).
     subscription_id: i64,
+    /// Control session that issued the StartRecording / ExtendRecording.
+    /// Used to target `RecordingSignal` events back to the same session.
+    requesting_cs_id: i64,
+    /// Correlation id of the StartRecording / ExtendRecording request.
+    /// Java sets this as the correlation_id on START / STOP signals so a
+    /// client tracking signals can match them to its original request.
+    requesting_cor_id: i64,
     /// If non-`None`, the recording_id of the *first* image. Maintained
     /// for `extend` compatibility (extend mode requires exactly one image).
     extending_recording_id: Option<i64>,
@@ -181,8 +188,18 @@ struct ReplicationState {
     src_replay_session_id: i64,
     /// Stop position requested (or NULL_VALUE for continuous).
     stop_position: i64,
-    /// Local replay channel we asked the source to publish to.
+    /// Local replay channel we asked the source to publish to. For
+    /// MDS replications this is the full URI WITH endpoint — it's
+    /// the address the SRC archive's replay publication targets.
     replay_channel: String,
+    /// The channel string we hand to `handle_start_recording` for the
+    /// DST recording subscription. For non-MDS this is the same as
+    /// `replay_channel`; for MDS this is the MDS-stripped URI (no
+    /// endpoint, with `control-mode=manual` and `tags=...`) so
+    /// Aeron creates a multi-destination subscription instead of a
+    /// regular one. Concrete endpoints are then added via
+    /// `addDestination`.
+    subscription_channel: String,
     replay_stream_id: i32,
     /// Increasing correlation id seed.
     next_correlation_id: i64,
@@ -199,18 +216,85 @@ struct ReplicationState {
     /// sent.
     ok_sent: bool,
     done: bool,
+    /// REPLICATE RecordingSignal already emitted for this session.
+    replicate_signal_sent: bool,
+    /// REPLICATE_END RecordingSignal already emitted for this session.
+    replicate_end_signal_sent: bool,
+
+    // -------- live-merge / tagged (MDS) replication --------
+    /// User-supplied live destination URI (empty when not live merging).
+    /// When set, after the replay catches up to the source's current
+    /// recording position we add this destination to the MDS
+    /// subscription and then drop the replay destination — the local
+    /// recording continues from the live publisher.
+    live_destination: String,
+    /// MDS mode is enabled when `live_destination` is set OR the
+    /// client supplied explicit channel/subscription tag ids. In MDS
+    /// mode the local recording subscription is opened without an
+    /// endpoint and gains destinations via `asyncAddDestination`.
+    is_mds: bool,
+    /// Resolved channel tag id (`replication_id` if the caller passed
+    /// `NULL_VALUE`). Java's ReplicationSession does the same default.
+    /// Kept on the state for diagnostic logging; the value is also
+    /// already encoded into `subscription_channel` at construction.
+    #[allow(dead_code)]
+    channel_tag_id: i64,
+    #[allow(dead_code)]
+    subscription_tag_id: i64,
+    /// Concrete URI we asked the source archive to publish to — this
+    /// is what we issue `removeDestination` against once the live
+    /// destination has overtaken the replay.
+    replay_destination: String,
+    /// `true` once `addDestination(live_destination)` has been issued.
+    is_live_added: bool,
+    /// Handle to the replay destination, retained so that dropping it
+    /// triggers `removeDestination` in rusteron's RAII model.
+    replay_destination_handle: Option<rusteron_client::AeronAsyncDestination>,
+    /// Handle to the live destination, retained until the replication
+    /// session is torn down so the live source stays attached.
+    live_destination_handle: Option<rusteron_client::AeronAsyncDestination>,
+    /// `true` once the merge has completed (replay removed, MERGE
+    /// signal emitted).
+    is_merge_complete: bool,
+    /// Last `RecordingPosition` value we read for the SOURCE recording.
+    /// Updated periodically by `attempt_live_join`.
+    src_recording_position: i64,
+    /// epoch-ms of the next time we should re-query the source's
+    /// recording position. Limits how often we ping the source
+    /// archive once we're in CATCHUP / ATTEMPT_LIVE_JOIN.
+    next_position_query_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplicationFsmState {
     Connect,
     AwaitConnect,
+    /// Query the source archive's `ListRecording` for the recording
+    /// descriptor — needed before we open the local subscription so
+    /// the replay stream_id matches the source's (otherwise live-merge
+    /// destinations won't deliver into our subscription).
+    QuerySrcDescriptor,
+    AwaitSrcDescriptor,
     QuerySrcStopPosition,
     AwaitSrcStopPosition,
     StartLocalRecording,
+    /// Live-merge only: open the MDS subscription and add the
+    /// replay destination so the source archive can publish to it.
+    /// For non-MDS replication this is a no-op pass-through.
+    AddReplayDestination,
     SendReplay,
     AwaitReplay,
     Replicating,
+    /// Live-merge only: we're streaming replayed history; periodically
+    /// query the SOURCE recording position. Once the local image is
+    /// "close enough" to the source's current head we move to
+    /// `AttemptLiveJoin`.
+    Catchup,
+    /// Live-merge only: query the source's recording position; if the
+    /// gap is small, `addDestination(live_destination)`. Once the live
+    /// destination is delivering data, `removeDestination(replay)` and
+    /// signal MERGE.
+    AttemptLiveJoin,
     Done,
     Failed,
 }
@@ -1122,6 +1206,9 @@ impl ArchiveServer {
                 r.stop_position,
                 &r.src_control_channel,
                 r.src_control_stream_id,
+                &r.live_destination,
+                r.channel_tag_id,
+                r.subscription_tag_id,
             ),
             StopReplication(r) => self.handle_stop_replication(
                 r.control_session_id,
@@ -1379,6 +1466,8 @@ impl ArchiveServer {
             }
             recordings.push(RecordingState {
                 subscription_id,
+                requesting_cs_id: cs_id,
+                requesting_cor_id: cor_id,
                 extending_recording_id: extend_recording_id,
                 aeron_subscription: None,
                 images: Vec::new(),
@@ -1922,28 +2011,106 @@ impl ArchiveServer {
         stop_position: i64,
         src_control_channel: &str,
         src_control_stream_id: i32,
+        live_destination: &str,
+        channel_tag_id: i64,
+        subscription_tag_id: i64,
     ) {
+        // Live merge requires the source recording to be active
+        // (no fixed stop position). Java's ReplicationSession enforces
+        // this at the SRC_RECORDING_POSITION step; we surface the
+        // mismatch up-front so the client sees an immediate error
+        // rather than a confused timeout.
+        if !live_destination.is_empty() && stop_position != crate::error::NULL_VALUE {
+            self.send_error(
+                cs_id,
+                cor_id,
+                "live merge requires stop_position=NULL_VALUE",
+            );
+            return;
+        }
         let replication_id = self.next_replay_session_id.fetch_add(1, Ordering::Relaxed);
-        // Pick the replication channel from context if provided (Java
-        // archive does the same via `aeron.archive.replication.channel`),
-        // otherwise fall back to a small IPC channel for tests. Append
-        // a unique alias so multiple replications don't collide on the
-        // driver's per-channel slot.
-        // Replication channel: IPC by default. With the
-        // offer_block + term-aware publication URI scheme (matching
-        // Java's `ReplaySession`), cross-process IPC replay now
-        // tracks the consumer's subscriber position correctly.
+        let is_tagged = channel_tag_id != crate::error::NULL_VALUE
+            || subscription_tag_id != crate::error::NULL_VALUE;
+        let is_mds = is_tagged || !live_destination.is_empty();
+        // Default tag ids to `replication_id` when the caller didn't
+        // supply them, matching Java's ReplicationSession ctor.
+        let resolved_channel_tag_id = if channel_tag_id == crate::error::NULL_VALUE {
+            replication_id
+        } else {
+            channel_tag_id
+        };
+        let resolved_subscription_tag_id = if subscription_tag_id == crate::error::NULL_VALUE {
+            replication_id
+        } else {
+            subscription_tag_id
+        };
+        // Pick the replication channel from context (Java does the same
+        // via `aeron.archive.replication.channel`). For MDS / live-merge
+        // we strip the endpoint and add control-mode=manual + tags; the
+        // raw endpoint URI becomes the replay-destination we
+        // `addDestination` after the subscription is opened.
         let base_channel = self
             .conductor
             .context
             .replication_channel
             .clone()
-            .unwrap_or_else(|| "aeron:ipc?term-length=4m".into());
+            .unwrap_or_else(|| {
+                if is_mds {
+                    // Live-merge needs UDP — IPC has no MDS support.
+                    // Pick a deterministic loopback endpoint so the
+                    // replay actually reaches us.
+                    format!(
+                        "aeron:udp?endpoint=localhost:{}",
+                        9100 + (replication_id as u16 & 0x3FFF)
+                    )
+                } else {
+                    "aeron:ipc?term-length=4m".into()
+                }
+            });
         let sep = if base_channel.contains('?') { '|' } else { '?' };
+        // `replay_channel` is what the SOURCE archive publishes to. It
+        // is the original base URI (with endpoint) plus an alias so the
+        // source-side replay slot is uniquely keyed.
         let replay_channel = format!(
             "{}{}alias=replication-{}",
             base_channel, sep, replication_id
         );
+        // `subscription_channel` is what the DST archive subscribes on.
+        // For non-MDS it is identical to `replay_channel`. For MDS we
+        // strip the endpoint and add tags + control-mode=manual; the
+        // concrete endpoint is later added via `addDestination`.
+        let subscription_channel = if is_mds {
+            let stripped = strip_param(&replay_channel, "endpoint");
+            let extras = [
+                ("control-mode".to_string(), "manual".to_string()),
+                (
+                    "tags".to_string(),
+                    format!(
+                        "{},{}",
+                        resolved_channel_tag_id, resolved_subscription_tag_id
+                    ),
+                ),
+            ];
+            let mut s = stripped;
+            for (k, v) in &extras {
+                s.push(if s.contains('?') { '|' } else { '?' });
+                s.push_str(k);
+                s.push('=');
+                s.push_str(v);
+            }
+            s
+        } else {
+            replay_channel.clone()
+        };
+        let replay_destination = if is_mds {
+            // The DST opens the MDS subscription on `subscription_channel`
+            // (no endpoint) and then asks Aeron to receive from
+            // `replay_destination` (a concrete endpoint URI). The
+            // source archive publishes to the same endpoint.
+            replay_channel.clone()
+        } else {
+            String::new()
+        };
         let replay_stream_id = 9000 + (replication_id as i32 & 0xFFFF);
         let response_channel = format!("aeron:ipc?alias=replication-resp-{}", replication_id);
         let response_stream_id = 19000 + (replication_id as i32 & 0xFFFF);
@@ -1981,6 +2148,7 @@ impl ArchiveServer {
             src_replay_session_id: -1,
             stop_position,
             replay_channel,
+            subscription_channel,
             replay_stream_id,
             next_correlation_id: 1,
             bytes_replicated: 0,
@@ -1989,6 +2157,19 @@ impl ArchiveServer {
             requesting_cor_id: cor_id,
             ok_sent: false,
             done: false,
+            replicate_signal_sent: false,
+            replicate_end_signal_sent: false,
+            live_destination: live_destination.to_string(),
+            is_mds,
+            channel_tag_id: resolved_channel_tag_id,
+            subscription_tag_id: resolved_subscription_tag_id,
+            replay_destination,
+            is_live_added: false,
+            replay_destination_handle: None,
+            live_destination_handle: None,
+            is_merge_complete: false,
+            src_recording_position: crate::error::NULL_VALUE,
+            next_position_query_at: 0,
         });
         log::info!(
             "ArchiveServer: replicate src_recording_id={} replication_id={}",
@@ -2031,6 +2212,35 @@ impl ArchiveServer {
                 r.state,
                 ReplicationFsmState::Done | ReplicationFsmState::Failed
             ) {
+                // Emit REPLICATE_END exactly once per replication
+                // session, mirroring Java's emit in
+                // `ReplicationSession.close()` line 205. The dst
+                // recording_id may not be set in early-failure paths
+                // (e.g. CONNECT timeout); use NULL_VALUE in that case
+                // — Java does the same.
+                if !r.replicate_end_signal_sent {
+                    let dst_recording_id = self
+                        .recordings
+                        .lock()
+                        .iter()
+                        .find(|rec| rec.subscription_id == r.local_subscription_id)
+                        .and_then(|rec| rec.first_recording_id())
+                        .unwrap_or(crate::error::NULL_VALUE);
+                    let cs_id = r.requesting_cs_id;
+                    let cor_id = r.replication_id;
+                    let sub_id = r.local_subscription_id;
+                    self.with_session_mut(cs_id, |s| {
+                        let _ = s.response_proxy.send_recording_signal(
+                            cs_id,
+                            cor_id,
+                            dst_recording_id,
+                            sub_id,
+                            crate::error::NULL_VALUE,
+                            aeron_archive_codecs::messages::RecordingSignal::ReplicateEnd,
+                        );
+                    });
+                    r.replicate_end_signal_sent = true;
+                }
                 to_remove.push(i);
             }
         }
@@ -2048,6 +2258,16 @@ impl ArchiveServer {
             r.next_correlation_id += 1;
             r.next_correlation_id
         };
+        let prev_state = r.state;
+        let advance_log = |r: &ReplicationState| {
+            if r.state != prev_state {
+                log::debug!(
+                    "replication[{}]: {:?} -> {:?}",
+                    r.replication_id, prev_state, r.state
+                );
+            }
+        };
+        let _ = advance_log;
         match r.state {
             ReplicationFsmState::Connect => {
                 if !r.src_pub.is_connected() {
@@ -2073,11 +2293,84 @@ impl ArchiveServer {
                 if let Some(resp) = drain_for_response(&r.src_response, r.active_correlation_id) {
                     if matches!(resp.code, ControlResponseCode::Ok) {
                         r.src_control_session_id = resp.relevant_id;
-                        r.state = ReplicationFsmState::QuerySrcStopPosition;
+                        log::info!(
+                            "replication[{}]: connected to src, cs_id={}",
+                            r.replication_id, r.src_control_session_id
+                        );
+                        r.state = ReplicationFsmState::QuerySrcDescriptor;
                     } else {
                         r.state = ReplicationFsmState::Failed;
                         self.fail_replication(r, &resp.error_message);
                     }
+                }
+            }
+            ReplicationFsmState::QuerySrcDescriptor => {
+                use aeron_archive_codecs::messages::ListRecordingRequest;
+                let cor = dispatch_correlation(r);
+                let m = ListRecordingRequest {
+                    control_session_id: r.src_control_session_id,
+                    correlation_id: cor,
+                    recording_id: r.src_recording_id,
+                };
+                if send_to_source(&r.src_pub, &m).is_ok() {
+                    log::info!(
+                        "replication[{}]: sent ListRecordingRequest cor={} rec={}",
+                        r.replication_id, cor, r.src_recording_id
+                    );
+                    r.active_correlation_id = cor;
+                    r.state = ReplicationFsmState::AwaitSrcDescriptor;
+                }
+            }
+            ReplicationFsmState::AwaitSrcDescriptor => {
+                // The source may send back a ControlResponse with an
+                // error (e.g. unknown recording id) OR the descriptor
+                // event. Use the unified drainer so we don't lose
+                // one type by polling the other separately.
+                match drain_src(&r.src_response, r.active_correlation_id) {
+                    Some(SrcMessage::Response(resp)) => {
+                        if !matches!(resp.code, ControlResponseCode::Ok) {
+                            log::warn!(
+                                "replication[{}]: AwaitSrcDescriptor error from src: {}",
+                                r.replication_id, resp.error_message
+                            );
+                            r.state = ReplicationFsmState::Failed;
+                            self.fail_replication(r, &resp.error_message);
+                        }
+                        // OK ControlResponse — keep waiting for descriptor
+                        // (Java sends an OK before/after the descriptor
+                        // depending on the request shape).
+                    }
+                    Some(SrcMessage::Descriptor(desc)) => {
+                        log::info!(
+                            "replication[{}]: src descriptor stream_id={} session_id={} term_length={}",
+                            r.replication_id,
+                            desc.stream_id,
+                            desc.session_id,
+                            desc.term_buffer_length
+                        );
+                        // For MDS / live-merge we MUST use the source
+                        // recording's stream_id so a live destination
+                        // publication on the same stream_id delivers
+                        // into our MDS subscription. We must also pin
+                        // the replay publication's session-id to the
+                        // ORIGINAL recording's session_id so that the
+                        // replay frames and the live frames bind into
+                        // the SAME image — otherwise live merge
+                        // produces two parallel images and the merge
+                        // never converges. Java's ReplicationSession
+                        // does the same: `replaySessionId = sessionId`
+                        // (ReplicationSession.java line 314).
+                        if r.is_mds {
+                            r.replay_stream_id = desc.stream_id;
+                            r.replay_channel = append_channel_params(
+                                &r.replay_channel,
+                                &[("session-id", &desc.session_id.to_string())],
+                            );
+                            r.replay_destination = r.replay_channel.clone();
+                        }
+                        r.state = ReplicationFsmState::QuerySrcStopPosition;
+                    }
+                    None => {}
                 }
             }
             ReplicationFsmState::QuerySrcStopPosition => {
@@ -2096,9 +2389,17 @@ impl ArchiveServer {
                 if let Some(resp) = drain_for_response(&r.src_response, r.active_correlation_id) {
                     if matches!(resp.code, ControlResponseCode::Ok) {
                         // resp.relevant_id is the source's current position.
-                        if r.stop_position == crate::error::NULL_VALUE {
+                        // For LIVE MERGE we keep stop_position=NULL_VALUE so
+                        // the replay (and the DST recording) extend
+                        // indefinitely — the catchup loop later uses
+                        // `src_recording_position` (re-queried) to know
+                        // when to add the live destination.
+                        if r.stop_position == crate::error::NULL_VALUE
+                            && r.live_destination.is_empty()
+                        {
                             r.stop_position = resp.relevant_id;
                         }
+                        r.src_recording_position = resp.relevant_id;
                         r.state = ReplicationFsmState::StartLocalRecording;
                     } else {
                         r.state = ReplicationFsmState::Failed;
@@ -2107,13 +2408,16 @@ impl ArchiveServer {
                 }
             }
             ReplicationFsmState::StartLocalRecording => {
-                // Spin up our recording subscription on the replay channel.
-                // Replication always REMOTE — the replay publication is on
-                // the source archive, not local; no spy rewrite.
+                // Spin up our recording subscription. For non-MDS this
+                // subscribes directly on the replay channel; for MDS
+                // (live-merge / tagged) we subscribe on the stripped
+                // URI (`control-mode=manual`, with tags) and add the
+                // concrete endpoint as a destination in the next
+                // state.
                 self.handle_start_recording(
                     r.requesting_cs_id,
                     r.requesting_cor_id,
-                    &r.replay_channel,
+                    &r.subscription_channel,
                     &r.replay_channel,
                     r.replay_stream_id,
                     true,
@@ -2123,26 +2427,87 @@ impl ArchiveServer {
                         None
                     },
                 );
-                // start_recording sent the OK back; mark sent so we don't
-                // re-send.
                 r.ok_sent = true;
-                // Capture the subscription id we just allocated.
                 r.local_subscription_id = self
                     .recordings
                     .lock()
                     .last()
                     .map(|rec| rec.subscription_id)
                     .unwrap_or(-1);
-                r.state = ReplicationFsmState::SendReplay;
+                r.state = if r.is_mds {
+                    ReplicationFsmState::AddReplayDestination
+                } else {
+                    ReplicationFsmState::SendReplay
+                };
+            }
+            ReplicationFsmState::AddReplayDestination => {
+                // Issue an async addDestination(replay_destination) on
+                // the MDS subscription. We don't poll the destination
+                // handle for completion — the next state issues the
+                // ReplayRequest, and once data starts arriving we
+                // know the destination is live.
+                let subscription_clone = self
+                    .recordings
+                    .lock()
+                    .iter()
+                    .find(|rec| rec.subscription_id == r.local_subscription_id)
+                    .and_then(|rec| rec.aeron_subscription.clone());
+                match subscription_clone {
+                    None => return, // subscription not yet installed; try again next tick
+                    Some(sub) => {
+                        if let Ok(uri_c) = std::ffi::CString::new(r.replay_destination.clone()) {
+                            match rusteron_client::AeronAsyncDestination::aeron_subscription_async_add_destination(
+                                &self.aeron, &sub, uri_c.as_c_str(),
+                            ) {
+                                Ok(handle) => {
+                                    r.replay_destination_handle = Some(handle);
+                                    log::info!(
+                                        "replication[{}]: addDestination(replay) uri={}",
+                                        r.replication_id, r.replay_destination
+                                    );
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "replication[{}]: addDestination(replay) failed: {:?}",
+                                        r.replication_id, e
+                                    );
+                                    r.state = ReplicationFsmState::Failed;
+                                    self.fail_replication(
+                                        r,
+                                        "failed to add replay destination",
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        r.state = ReplicationFsmState::SendReplay;
+                    }
+                }
             }
             ReplicationFsmState::SendReplay => {
                 let cor = dispatch_correlation(r);
+                // Bounded replication: ask the source to replay only up
+                // to stop_position (mirrors Java's ReplicationSession.replay
+                // length = dstStopPosition - replayPosition). Without this
+                // the source replays everything past the bound and the
+                // local recording subscription keeps absorbing data.
+                //
+                // Unbounded: NULL_LENGTH (-1) → source replays from position
+                // to the recording's natural stop. Sending i64::MAX would
+                // make the replay loop spin forever past the recording's
+                // end since `handle_start_replay` treats it as a positive
+                // explicit length.
+                let replay_length = if r.stop_position == crate::error::NULL_VALUE {
+                    -1_i64
+                } else {
+                    (r.stop_position - r.bytes_replicated.max(0)).max(0)
+                };
                 let m = ReplayRequest {
                     control_session_id: r.src_control_session_id,
                     correlation_id: cor,
                     recording_id: r.src_recording_id,
                     position: 0,
-                    length: i64::MAX,
+                    length: replay_length,
                     replay_stream_id: r.replay_stream_id,
                     file_io_max_length: 0,
                     replay_token: 0,
@@ -2165,23 +2530,226 @@ impl ArchiveServer {
                 }
             }
             ReplicationFsmState::Replicating => {
-                // Track local recording's progress.
+                // Track local recording's progress and resolve the
+                // dst recording_id from the recording state (assigned
+                // once the first image binds).
                 let recordings = self.recordings.lock();
-                let pos = recordings
+                let (pos, dst_recording_id) = recordings
                     .iter()
                     .find(|rec| rec.subscription_id == r.local_subscription_id)
-                    .map(|rec| rec.bytes_recorded)
-                    .unwrap_or(r.bytes_replicated);
+                    .map(|rec| {
+                        (
+                            rec.bytes_recorded,
+                            rec.first_recording_id()
+                                .unwrap_or(crate::error::NULL_VALUE),
+                        )
+                    })
+                    .unwrap_or((r.bytes_replicated, crate::error::NULL_VALUE));
                 drop(recordings);
                 r.bytes_replicated = pos;
+                // Emit REPLICATE on first observed data arrival, once
+                // the dst recording_id is known. Java emits this in
+                // `ReplicationSession.replicateDescriptor()` right
+                // after the new dst recording is created.
+                if !r.replicate_signal_sent
+                    && dst_recording_id != crate::error::NULL_VALUE
+                    && pos > 0
+                {
+                    self.with_session_mut(r.requesting_cs_id, |s| {
+                        let _ = s.response_proxy.send_recording_signal(
+                            r.requesting_cs_id,
+                            r.replication_id,
+                            dst_recording_id,
+                            r.local_subscription_id,
+                            pos,
+                            aeron_archive_codecs::messages::RecordingSignal::Replicate,
+                        );
+                    });
+                    r.replicate_signal_sent = true;
+                }
                 if r.stop_position != crate::error::NULL_VALUE && pos >= r.stop_position {
+                    // Bounded replication hit its target → emit SYNC
+                    // before transitioning. Java emits SYNC at the
+                    // same place in `ReplicationSession.replicate()`.
+                    self.with_session_mut(r.requesting_cs_id, |s| {
+                        let _ = s.response_proxy.send_recording_signal(
+                            r.requesting_cs_id,
+                            r.replication_id,
+                            dst_recording_id,
+                            r.local_subscription_id,
+                            pos,
+                            aeron_archive_codecs::messages::RecordingSignal::Sync,
+                        );
+                    });
                     r.state = ReplicationFsmState::Done;
+                } else if !r.live_destination.is_empty() && pos > 0 {
+                    // Live-merge replication — once we've seen the
+                    // first byte of replay we start the catchup
+                    // dance against the source's CURRENT recording
+                    // position.
+                    r.state = ReplicationFsmState::Catchup;
                 }
                 if r.done {
                     r.state = ReplicationFsmState::Done;
                 }
             }
+            ReplicationFsmState::Catchup => {
+                self.live_merge_step(r);
+            }
+            ReplicationFsmState::AttemptLiveJoin => {
+                self.live_merge_step(r);
+            }
             ReplicationFsmState::Done | ReplicationFsmState::Failed => {}
+        }
+    }
+
+    /// Shared step for CATCHUP and ATTEMPT_LIVE_JOIN.
+    ///
+    /// Behaviour mirrors `ReplicationSession.catchup` + `attemptLiveJoin`:
+    ///   1. Periodically query the SOURCE archive's recording position.
+    ///   2. Once the local image is within ~one term of the source's
+    ///      current head, addDestination(live_destination).
+    ///   3. Once the local image has crossed the position at which
+    ///      we added live, removeDestination(replay_destination),
+    ///      emit MERGE signal, transition to Done.
+    fn live_merge_step(&self, r: &mut ReplicationState) {
+        use aeron_archive_codecs::messages::RecordingPositionRequest;
+
+        // Update local position from the recording subscription.
+        let (local_pos, dst_recording_id) = {
+            let recordings = self.recordings.lock();
+            recordings
+                .iter()
+                .find(|rec| rec.subscription_id == r.local_subscription_id)
+                .map(|rec| {
+                    (
+                        rec.bytes_recorded,
+                        rec.first_recording_id().unwrap_or(crate::error::NULL_VALUE),
+                    )
+                })
+                .unwrap_or((r.bytes_replicated, crate::error::NULL_VALUE))
+        };
+        r.bytes_replicated = local_pos;
+
+        // Throttle source-position queries to once every ~500 ms;
+        // and only one in flight at a time.
+        let now = now_ms();
+        if r.active_correlation_id == crate::error::NULL_VALUE
+            || r.active_correlation_id == -1
+        {
+            if now >= r.next_position_query_at {
+                let cor = {
+                    r.next_correlation_id += 1;
+                    r.next_correlation_id
+                };
+                let m = RecordingPositionRequest {
+                    control_session_id: r.src_control_session_id,
+                    correlation_id: cor,
+                    recording_id: r.src_recording_id,
+                };
+                if send_to_source(&r.src_pub, &m).is_ok() {
+                    r.active_correlation_id = cor;
+                    r.next_position_query_at = now + 500;
+                }
+            }
+        } else if let Some(resp) =
+            drain_for_response(&r.src_response, r.active_correlation_id)
+        {
+            r.active_correlation_id = -1;
+            if !matches!(resp.code, ControlResponseCode::Ok) {
+                r.state = ReplicationFsmState::Failed;
+                self.fail_replication(r, &resp.error_message);
+                return;
+            }
+            r.src_recording_position = resp.relevant_id;
+            if r.src_recording_position == crate::error::NULL_VALUE {
+                // Source recording is no longer active → cannot live
+                // merge. Surface as failure (Java raises
+                // ArchiveException at this exact spot).
+                r.state = ReplicationFsmState::Failed;
+                self.fail_replication(
+                    r,
+                    "cannot live merge: source recording is no longer active",
+                );
+                return;
+            }
+        }
+
+        if r.src_recording_position == crate::error::NULL_VALUE {
+            return; // haven't observed source position yet
+        }
+
+        let gap = r.src_recording_position - local_pos;
+        // Add live destination once we're within ~one term of the
+        // source. Java's catchup threshold is `termBufferLength / 4`;
+        // we use 1 MiB as a conservative default that works for the
+        // typical 1 MiB / 4 MiB term lengths used in tests.
+        let catchup_threshold: i64 = 1024 * 1024;
+        if !r.is_live_added && gap <= catchup_threshold {
+            let sub_clone = self
+                .recordings
+                .lock()
+                .iter()
+                .find(|rec| rec.subscription_id == r.local_subscription_id)
+                .and_then(|rec| rec.aeron_subscription.clone());
+            if let Some(sub) = sub_clone {
+                if let Ok(uri_c) = std::ffi::CString::new(r.live_destination.clone()) {
+                    match rusteron_client::AeronAsyncDestination::aeron_subscription_async_add_destination(
+                        &self.aeron, &sub, uri_c.as_c_str(),
+                    ) {
+                        Ok(handle) => {
+                            r.live_destination_handle = Some(handle);
+                            r.is_live_added = true;
+                            r.state = ReplicationFsmState::AttemptLiveJoin;
+                            log::info!(
+                                "replication[{}]: addDestination(live) uri={} gap={}",
+                                r.replication_id, r.live_destination, gap
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "replication[{}]: addDestination(live) failed: {:?}",
+                                r.replication_id, e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Once the live destination is added AND the local position
+        // has overtaken the source's current position, we know the
+        // live publisher is delivering data through the MDS
+        // subscription — drop the replay destination and signal MERGE.
+        // Java uses `image.activeTransportCount() >= 2` as the
+        // confirmation that both replay and live destinations are
+        // simultaneously delivering; rusteron exposes the same idea
+        // via image_count() on the subscription growing past 1, but
+        // for the simpler MDS topology a position-overtake check is
+        // sufficient and avoids depending on the image accessor.
+        if r.is_live_added && local_pos >= r.src_recording_position {
+            // Dropping the AeronAsyncDestination handle triggers
+            // `aeron_subscription_async_remove_destination` via
+            // rusteron's RAII destructor — that's how rusteron
+            // models the C "add" / "remove" pair.
+            if r.replay_destination_handle.take().is_some() {
+                log::info!(
+                    "replication[{}]: removeDestination(replay) uri={} pos={}",
+                    r.replication_id, r.replay_destination, local_pos
+                );
+            }
+            self.with_session_mut(r.requesting_cs_id, |s| {
+                let _ = s.response_proxy.send_recording_signal(
+                    r.requesting_cs_id,
+                    r.replication_id,
+                    dst_recording_id,
+                    r.local_subscription_id,
+                    local_pos,
+                    aeron_archive_codecs::messages::RecordingSignal::Merge,
+                );
+            });
+            r.is_merge_complete = true;
+            r.state = ReplicationFsmState::Done;
         }
     }
 
@@ -2308,7 +2876,9 @@ impl ArchiveServer {
 
     fn finalise_recording(&self, mut rec: RecordingState) {
         // Close every per-image writer and record the stop position in the
-        // catalog.
+        // catalog. Also collect (recording_id, stop_bytes) so we can emit
+        // a STOP RecordingSignal per-recording afterwards.
+        let mut stop_pairs: Vec<(i64, i64)> = Vec::with_capacity(rec.images.len());
         let mut catalog = self.conductor.catalog.lock();
         for img_rec in rec.images.drain(..) {
             let recording_id = img_rec.recording_id;
@@ -2320,20 +2890,31 @@ impl ArchiveServer {
                 recording_id,
                 bytes
             );
-            // We hold the lock across the events.lock() below to keep this
-            // simple — drop+re-take is unnecessary here since Catalog ops
-            // are short.
+            stop_pairs.push((recording_id, bytes));
         }
         drop(catalog);
         // Best-effort `RecordingStopped` events.
         if let Some(events) = self.events.lock().as_mut() {
-            // We lost per-image counts here, so emit a single aggregated
-            // stop event. Java emits per-image; we approximate.
             let _ = events.stopped(
                 rec.first_recording_id().unwrap_or(crate::error::NULL_VALUE),
                 0,
                 rec.bytes_recorded,
             );
+        }
+        // Emit STOP RecordingSignal events on the control session that
+        // started the recording, mirroring Java's
+        // `ArchiveConductor.removeRecordingSession` line 1287.
+        for (recording_id, bytes) in stop_pairs {
+            self.with_session_mut(rec.requesting_cs_id, |s| {
+                let _ = s.response_proxy.send_recording_signal(
+                    rec.requesting_cs_id,
+                    rec.requesting_cor_id,
+                    recording_id,
+                    rec.subscription_id,
+                    bytes,
+                    aeron_archive_codecs::messages::RecordingSignal::Stop,
+                );
+            });
         }
     }
 
@@ -2375,8 +2956,19 @@ impl ArchiveServer {
         } else {
             position
         };
-        let stop = if summary.stop_position == crate::error::NULL_VALUE {
-            actual_position + length.max(0)
+        let is_active_source = summary.stop_position == crate::error::NULL_VALUE;
+        let unbounded_live = length < 0 && is_active_source;
+        let stop = if is_active_source {
+            if length < 0 {
+                // Live (active) source + unbounded length → reader
+                // tracks the LIVE edge: `RecordingReader.remaining()`
+                // returns `i64::MAX` when `stop_position == NULL_VALUE`,
+                // so we read whatever segment-file bytes are present
+                // and return 0 at the live edge (drive loop loops).
+                crate::error::NULL_VALUE
+            } else {
+                actual_position + length
+            }
         } else {
             summary.stop_position
         };
@@ -2396,7 +2988,13 @@ impl ArchiveServer {
             }
         };
         let bytes_remaining = if length < 0 {
-            stop - actual_position
+            if unbounded_live {
+                // Sentinel: tracks the live edge forever. Drive loop
+                // checks `bytes_read == 0` and yields, then retries.
+                i64::MAX
+            } else {
+                stop - actual_position
+            }
         } else {
             length
         };
@@ -3198,6 +3796,8 @@ fn available_disk_bytes(path: &std::path::Path) -> Option<i64> {
 fn replace_recording(rec: &mut RecordingState) -> RecordingState {
     RecordingState {
         subscription_id: rec.subscription_id,
+        requesting_cs_id: rec.requesting_cs_id,
+        requesting_cor_id: rec.requesting_cor_id,
         extending_recording_id: rec.extending_recording_id,
         aeron_subscription: rec.aeron_subscription.take(),
         images: std::mem::take(&mut rec.images),
@@ -3253,6 +3853,34 @@ fn align_up(x: usize, align: usize) -> usize {
 ///
 /// Implementation: parse base URI into (scheme, params), update or
 /// insert each param, re-serialise.
+/// Strip a single `key=value` param out of an Aeron channel URI,
+/// preserving the rest. Used to build MDS subscription URIs (which
+/// must NOT carry an endpoint — the endpoint is added later via
+/// `addDestination`).
+fn strip_param(channel: &str, key: &str) -> String {
+    let q = match channel.find('?') {
+        Some(i) => i,
+        None => return channel.to_string(),
+    };
+    let scheme = &channel[..q];
+    let mut kept: Vec<&str> = Vec::new();
+    for kv in channel[q + 1..].split('|') {
+        if kv.is_empty() {
+            continue;
+        }
+        let k = kv.split_once('=').map(|(k, _)| k).unwrap_or(kv);
+        if k == key {
+            continue;
+        }
+        kept.push(kv);
+    }
+    if kept.is_empty() {
+        scheme.to_string()
+    } else {
+        format!("{}?{}", scheme, kept.join("|"))
+    }
+}
+
 fn parse_session_id_param(channel: &str) -> Option<i32> {
     let q = channel.find('?')?;
     for kv in channel[q + 1..].split('|') {
@@ -3409,6 +4037,22 @@ fn bind_image_to_recording(
         position_counter,
     });
     rec.bytes_recorded += start_position;
+
+    // Emit a START RecordingSignal on the control session that
+    // initiated this recording. Java does the same in
+    // `ArchiveConductor.startRecordingSession` line 1984. Clients
+    // that wait on `RecordingSignalPoller` depend on this event to
+    // know the recording is live.
+    server.with_session_mut(rec.requesting_cs_id, |s| {
+        let _ = s.response_proxy.send_recording_signal(
+            rec.requesting_cs_id,
+            rec.requesting_cor_id,
+            recording_id,
+            rec.subscription_id,
+            start_position,
+            aeron_archive_codecs::messages::RecordingSignal::Start,
+        );
+    });
     Ok(())
 }
 
@@ -3481,34 +4125,83 @@ macro_rules! impl_source_msg {
 impl_source_msg!(
     aeron_archive_codecs::messages::ConnectRequest,
     aeron_archive_codecs::messages::ReplayRequest,
-    aeron_archive_codecs::messages::RecordingPositionRequest
+    aeron_archive_codecs::messages::RecordingPositionRequest,
+    aeron_archive_codecs::messages::ListRecordingRequest
 );
 
 /// Drain the source-archive response source for a `ControlResponse` matching
 /// `correlation_id`. Returns `Some(resp)` if found this iteration, `None`
 /// otherwise.
-fn drain_for_response(
-    src: &RusteronFragmentSource,
-    correlation_id: i64,
-) -> Option<aeron_archive_codecs::messages::ControlResponse> {
+/// One drained frame from the source-archive response stream.
+/// Restricted to the message types our replication FSM cares about;
+/// other templates are silently skipped.
+#[allow(clippy::large_enum_variant)]
+enum SrcMessage {
+    Response(aeron_archive_codecs::messages::ControlResponse),
+    Descriptor(aeron_archive_codecs::messages::RecordingDescriptor),
+}
+
+/// Drain up to one matching frame per call from the source-archive
+/// response stream. Polls a small batch and stops at the first frame
+/// whose template + correlation matches.
+///
+/// The caller MUST go through this single entry point (rather than
+/// the older per-template `drain_for_response` / `drain_for_descriptor`
+/// pair). When the source archive sends a descriptor and a
+/// follow-up OK ControlResponse interleaved on the same stream,
+/// calling two separate drainers would have each consume the OTHER
+/// type's frame and discard it — exactly the bug that broke
+/// J2R after we wired in `QuerySrcDescriptor`.
+fn drain_src(src: &RusteronFragmentSource, correlation_id: i64) -> Option<SrcMessage> {
     use aeron_archive_codecs::buffer::Slice;
     use aeron_archive_codecs::header::MessageHeaderDecoder;
-    use aeron_archive_codecs::messages::ControlResponse;
-    let mut found: Option<ControlResponse> = None;
+    use aeron_archive_codecs::messages::{ControlResponse, RecordingDescriptor};
+    let mut found: Option<SrcMessage> = None;
     crate::client::transport::FragmentSource::poll(src, 16, |frame| {
         if found.is_some() {
             return;
         }
         let h = MessageHeaderDecoder::wrap(Slice::new(frame), 0);
-        if h.template_id() == ControlResponse::TEMPLATE_ID {
-            if let Ok(r) = ControlResponse::decode(Slice::new(frame)) {
-                if r.correlation_id == correlation_id {
-                    found = Some(r);
+        match h.template_id() {
+            t if t == ControlResponse::TEMPLATE_ID => {
+                if let Ok(r) = ControlResponse::decode(Slice::new(frame)) {
+                    if r.correlation_id == correlation_id {
+                        found = Some(SrcMessage::Response(r));
+                    }
                 }
             }
+            t if t == RecordingDescriptor::TEMPLATE_ID => {
+                if let Ok(d) = RecordingDescriptor::decode(Slice::new(frame)) {
+                    if d.correlation_id == correlation_id {
+                        found = Some(SrcMessage::Descriptor(d));
+                    }
+                }
+            }
+            _ => {}
         }
     });
     found
+}
+
+fn drain_for_response(
+    src: &RusteronFragmentSource,
+    correlation_id: i64,
+) -> Option<aeron_archive_codecs::messages::ControlResponse> {
+    match drain_src(src, correlation_id) {
+        Some(SrcMessage::Response(r)) => Some(r),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn drain_for_descriptor(
+    src: &RusteronFragmentSource,
+    correlation_id: i64,
+) -> Option<aeron_archive_codecs::messages::RecordingDescriptor> {
+    match drain_src(src, correlation_id) {
+        Some(SrcMessage::Descriptor(d)) => Some(d),
+        _ => None,
+    }
 }
 
 /// Best-effort: open a publication on the recording-events channel. Returns

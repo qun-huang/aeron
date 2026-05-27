@@ -38,7 +38,17 @@ pub enum ControlResponseEvent {
 
 #[derive(Default)]
 pub struct ControlResponsePoller {
+    /// Most recently decoded event from the latest `poll` (kept for
+    /// back-compat with the original API).
     last: Option<ControlResponseEvent>,
+    /// FIFO queue of every event observed since the last drain.
+    /// Callers that need to match a specific correlation id under
+    /// bursty traffic (where one `poll(N)` decodes more than one
+    /// event — e.g. signal events interleaved with OK responses)
+    /// should drain via `take_next_event()` rather than relying on
+    /// `last_event()`, which would silently drop everything but the
+    /// latest.
+    events: std::collections::VecDeque<ControlResponseEvent>,
     fragments_consumed: usize,
 }
 
@@ -47,16 +57,22 @@ impl ControlResponsePoller {
         Self::default()
     }
 
-    /// Drain up to `fragment_limit` fragments from `source`. The latest event
-    /// is available via `last_event()`.
+    /// Drain up to `fragment_limit` fragments from `source`. Each
+    /// decoded event is appended to the internal queue *and* recorded
+    /// as `last` (for back-compat); call `take_next_event` to
+    /// consume in FIFO order, or `last_event`/`take_last_event` to
+    /// observe the most-recent event only.
     pub fn poll<S: FragmentSource>(&mut self, source: &S, fragment_limit: usize) -> usize {
-        let mut last_event: Option<ControlResponseEvent> = None;
+        let events = &mut self.events;
+        let mut last: Option<ControlResponseEvent> = None;
         let n = source.poll(fragment_limit, |frame| {
-            last_event = Some(decode_event(frame));
+            let ev = decode_event(frame);
+            events.push_back(ev.clone());
+            last = Some(ev);
         });
         self.fragments_consumed = self.fragments_consumed.saturating_add(n);
-        if let Some(ev) = last_event {
-            self.last = Some(ev);
+        if last.is_some() {
+            self.last = last;
         }
         n
     }
@@ -68,6 +84,18 @@ impl ControlResponsePoller {
 
     pub fn take_last_event(&mut self) -> Option<ControlResponseEvent> {
         self.last.take()
+    }
+
+    /// Drain events in FIFO order. Returns `None` once the queue
+    /// is empty. Pair with a `poll` loop:
+    /// ```ignore
+    /// loop {
+    ///     poller.poll(&fs, 16);
+    ///     while let Some(ev) = poller.take_next_event() { ... }
+    /// }
+    /// ```
+    pub fn take_next_event(&mut self) -> Option<ControlResponseEvent> {
+        self.events.pop_front()
     }
 
     pub fn fragments_consumed(&self) -> usize {
