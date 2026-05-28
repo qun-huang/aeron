@@ -25,6 +25,13 @@ impl<P: RecordingEventsPublication> ControlResponseProxy<P> {
         }
     }
 
+    /// Borrow the underlying publication — used by the conductor's
+    /// pending-connect-reply driver to call `is_connected` without
+    /// sending anything.
+    pub fn publication(&self) -> &P {
+        &self.publication
+    }
+
     pub fn send_response(
         &mut self,
         control_session_id: i64,

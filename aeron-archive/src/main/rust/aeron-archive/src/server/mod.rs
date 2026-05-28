@@ -15,6 +15,7 @@
 //! without an Aeron driver.
 
 pub mod archive_conductor;
+pub mod auth_registry;
 pub mod authentication;
 pub mod authorisation;
 pub mod control_response_proxy;
@@ -35,6 +36,7 @@ pub mod session;
 pub mod update_channel_session;
 
 pub use archive_conductor::ArchiveConductor;
+pub use auth_registry::{has_authenticator, instantiate_authenticator, register_authenticator};
 pub use authentication::{
     AuthDecision, Authenticator as ServerAuthenticator,
     NullAuthenticator as ServerNullAuthenticator, SampleAuthenticator,

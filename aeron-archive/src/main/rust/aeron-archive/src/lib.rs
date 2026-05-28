@@ -51,6 +51,7 @@ pub mod segment;
 pub mod server;
 pub mod status;
 pub mod transport;
+pub mod uri;
 pub mod version;
 
 pub use context::{ArchiveContext, ArchiveThreadingMode};

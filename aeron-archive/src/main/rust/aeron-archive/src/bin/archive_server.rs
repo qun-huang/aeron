@@ -161,15 +161,32 @@ fn main() {
         }
     };
 
-    // If the test rig requested SampleAuthenticator, install it. The runtime
-    // honours the configured supplier name internally too; this preserves the
-    // existing override hook used by tests.
+    // Resolve the configured supplier through the registry (see
+    // `server::auth_registry`). Built-in registrations cover
+    // DefaultAuthenticatorSupplier (no-op) and SampleAuthenticatorSupplier
+    // (test fixture). Crates that embed this binary can call
+    // `aeron_archive::server::register_authenticator` before
+    // `run_archive_server` to register custom names.
     if let Some(supplier) = prop("aeron.archive.authenticator.supplier") {
-        if supplier.contains("Sample") {
+        if let Some(auth) = aeron_archive::server::instantiate_authenticator(&supplier) {
+            server.set_authenticator(auth);
+            log::info!(
+                "archive-server: authenticator '{}' installed via registry",
+                supplier
+            );
+        } else if supplier.contains("Sample") {
+            // Backstop for tests that pass non-canonical Sample* names.
             server.set_authenticator(Box::new(
                 aeron_archive::server::authentication::SampleAuthenticator::new(),
             ));
-            log::info!("archive-server: SampleAuthenticator installed");
+            log::info!("archive-server: SampleAuthenticator installed (name fallback)");
+        } else {
+            log::warn!(
+                "archive-server: authenticator supplier '{}' not registered — defaulting to \
+                 NullAuthenticator. Register custom authenticators via \
+                 `aeron_archive::server::register_authenticator(...)` before launch.",
+                supplier
+            );
         }
     }
 

@@ -82,6 +82,38 @@ struct SessionEntry {
     /// sessions whose `last_activity_ms` lags by more than
     /// `connect_timeout_ms` (Java does the same).
     last_activity_ms: i64,
+    /// When `Some`, the conductor is still waiting for the response
+    /// publication's driver-side pairing to complete before the OK
+    /// reply for Connect can be sent. Set ONLY for response-mode
+    /// channels (which need an SM-pairing round-trip before the pub
+    /// becomes connected). Holds (correlation_id, version_or_challenge_state,
+    /// deadline_ms). When the pub flips to connected (or deadline
+    /// hits), the conductor sends the deferred reply and clears
+    /// this slot. Mirrors Java's `AeronArchive.AsyncConnect` state
+    /// machine — but here only the connect-OK reply is deferred,
+    /// because the rest of our connect logic is synchronous.
+    pending_connect_reply: Option<PendingConnectReply>,
+}
+
+#[derive(Debug, Clone)]
+struct ReplayTokenEntry {
+    recording_id: i64,
+    control_session_id: i64,
+    deadline_ms: i64,
+}
+
+struct PendingConnectReply {
+    correlation_id: i64,
+    /// `Some(challenge_bytes)` when the authenticator asked for a
+    /// challenge — the conductor sends `send_challenge` once the pub
+    /// is up. `None` when the authenticator immediately accepted —
+    /// conductor sends `send_ok`.
+    challenge: Option<Vec<u8>>,
+    /// `false` when authentication was rejected — conductor sends
+    /// `send_error` once the pub is up so the client observes the
+    /// rejection.
+    rejected: bool,
+    deadline_ms: i64,
 }
 
 /// Adapter for `RusteronControlPublication` → `RecordingEventsPublication`.
@@ -89,6 +121,9 @@ pub struct ServerSidePub(pub RusteronControlPublication);
 impl RecordingEventsPublication for ServerSidePub {
     fn offer(&self, bytes: &[u8]) -> bool {
         matches!(self.0.offer(bytes), OfferResult::Sent(_))
+    }
+    fn is_connected(&self) -> bool {
+        crate::client::transport::ControlPublication::is_connected(&self.0)
     }
 }
 
@@ -128,6 +163,12 @@ struct RecordingState {
     /// If non-`None`, the recording_id of the *first* image. Maintained
     /// for `extend` compatibility (extend mode requires exactly one image).
     extending_recording_id: Option<i64>,
+    /// Captured stop_position of the extended recording, recorded
+    /// BEFORE we reset the catalog field to NULL_VALUE. The recorder
+    /// writes new data starting at this position so we don't
+    /// overwrite the previously-archived bytes. None for fresh
+    /// recordings.
+    extend_resume_position: Option<i64>,
     /// `None` only during the reservation window: a slot is pushed before
     /// the (blocking) `add_subscription` call so that the cap and
     /// duplicate-channel checks are atomic with the slot allocation; the
@@ -354,6 +395,18 @@ struct ReplayState {
     /// last frame in the batch was a padding frame). Posted via
     /// append_padding after offer_block succeeds.
     pending_padding: i32,
+    /// When `true`, the drive loop reads frame-by-frame and uses
+    /// `publication.offer(payload)` rather than `offer_block`. This
+    /// is required for `control-mode=response` replays where the
+    /// publication's term layout / session_id are set by the
+    /// response-mode handshake (NOT pinned via URI), so the
+    /// pre-framed recording bytes would land in a parallel image
+    /// with the wrong session_id. With `offer` the publication
+    /// writes its own frame header.
+    use_offer_path: bool,
+    /// Last time we logged "blocked on publication window" — used to
+    /// rate-limit diagnostic output for stuck response-mode pairings.
+    last_window_block_log: Option<std::time::Instant>,
 }
 
 /// Top-level runtime state.
@@ -404,6 +457,16 @@ pub struct ArchiveServer {
     next_session_id: AtomicI64,
     next_subscription_id: AtomicI64,
     next_replay_session_id: AtomicI64,
+    /// Token table for response-mode replay session handoff —
+    /// `requestReplayToken` allocates an entry; `Replay` with
+    /// `control-mode=response` looks it up to find the original
+    /// control session. Java maintains an identical
+    /// `controlSessionByReplayToken` map in `ArchiveConductor`.
+    replay_tokens: Mutex<std::collections::HashMap<i64, ReplayTokenEntry>>,
+    /// xorshift64 state used to mint unguessable replay tokens
+    /// (matches Java's `random.nextLong()` approach but seeded once
+    /// from system time at startup).
+    replay_token_rng: AtomicI64,
     shutdown: Arc<AtomicBool>,
     /// Epoch ms of the last session-liveness sweep. Conductor checks
     /// `now - last >= session_liveness_check_interval_ms` to decide
@@ -571,7 +634,12 @@ impl ArchiveServer {
         // never hits (1) in practice because its control_channel
         // default is UDP, but the Rust port's tests use IPC so we
         // need the guard.
-        let control_is_ipc = context.control_channel.starts_with("aeron:ipc");
+        // Use ChannelUri::is_ipc rather than a `starts_with("aeron:ipc")`
+        // check so we correctly recognise `aeron:ipc?...` *and* mis-typed
+        // variants caught by the parser before reaching here.
+        let control_is_ipc = crate::uri::ChannelUri::parse(&context.control_channel)
+            .map(|u| u.is_ipc())
+            .unwrap_or(false);
         let local_redundant = context.control_channel_enabled
             && (control_is_ipc
                 || (context.control_channel == context.local_control_channel
@@ -634,6 +702,19 @@ impl ArchiveServer {
             authorisation: parking_lot::RwLock::new(Box::new(AllowAll)),
             idle_strategy: Mutex::new(idle_strategy),
             next_session_id: AtomicI64::new(1),
+            replay_tokens: Mutex::new(std::collections::HashMap::new()),
+            // Seed xorshift64 from the boot epoch nanos + pid to make
+            // tokens unguessable across restarts (collisions inside
+            // the 64-bit space are negligible).
+            replay_token_rng: AtomicI64::new({
+                let seed = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as i64)
+                    .unwrap_or(0))
+                    ^ (std::process::id() as i64).wrapping_shl(32);
+                // xorshift64 hates zero state.
+                if seed == 0 { 0x_dead_beef_cafe_babe_u64 as i64 } else { seed }
+            }),
             next_subscription_id: AtomicI64::new(1),
             next_replay_session_id: AtomicI64::new(1),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -902,20 +983,35 @@ impl ArchiveServer {
     /// drive replications, refresh the mark-file timestamp.
     fn conductor_work(&self) -> ArchiveResult<usize> {
         let mut work = 0usize;
-        let mut frames: Vec<Vec<u8>> = Vec::new();
+        // (frame_bytes, source_image_correlation_id).  The image id
+        // is needed to rewrite `response-correlation-id` on
+        // control-mode=response replay channels (see Java's
+        // `setupSessionAndChannelForReplay` / `image.correlationId()`).
+        let mut frames: Vec<(Vec<u8>, i64)> = Vec::new();
         if let Some(remote) = self.control_sub.as_ref() {
-            crate::client::transport::FragmentSource::poll(remote, 32, |f| frames.push(f.to_vec()));
+            crate::client::transport::FragmentSource::poll_with_image_id(
+                remote,
+                32,
+                |f, img_id| frames.push((f.to_vec(), img_id)),
+            );
         }
         if let Some(local) = self.local_control_sub.as_ref() {
-            crate::client::transport::FragmentSource::poll(local, 32, |f| frames.push(f.to_vec()));
+            crate::client::transport::FragmentSource::poll_with_image_id(
+                local,
+                32,
+                |f, img_id| frames.push((f.to_vec(), img_id)),
+            );
         }
-        for frame in frames {
+        for (frame, img_id) in frames {
             let req = crate::server::control_session_adapter::decode_request(&frame);
-            self.handle_request(&req)?;
+            self.handle_request_with_source(&req, img_id)?;
             work += 1;
         }
         // Drive in-flight replications.
         self.drive_replications();
+        // Drive deferred connect replies (response-mode sessions
+        // waiting on driver-side SM pairing).
+        self.drive_pending_connect_replies();
         // Periodic session-liveness sweep.
         {
             let now = now_ms();
@@ -943,7 +1039,11 @@ impl ArchiveServer {
         self.drive_replays()
     }
 
-    fn handle_request(&self, req: &ControlRequest) -> ArchiveResult<()> {
+    fn handle_request_with_source(
+        &self,
+        req: &ControlRequest,
+        source_image_correlation_id: i64,
+    ) -> ArchiveResult<()> {
         use ControlRequest::*;
         // Connect / Ping / KeepAlive / ChallengeResponse run before
         // authorisation check (they're the lifecycle-management requests).
@@ -966,18 +1066,30 @@ impl ArchiveServer {
             return Ok(());
         }
         match req {
-            Connect(c) => self.handle_connect(
-                c.correlation_id,
-                c.response_stream_id,
-                &c.response_channel,
-                &[],
-            )?,
-            AuthConnect(c) => self.handle_connect(
-                c.correlation_id,
-                c.response_stream_id,
-                &c.response_channel,
-                &c.encoded_credentials,
-            )?,
+            Connect(c) => {
+                let rewritten = rewrite_response_correlation_id(
+                    &c.response_channel,
+                    source_image_correlation_id,
+                );
+                self.handle_connect(
+                    c.correlation_id,
+                    c.response_stream_id,
+                    &rewritten,
+                    &[],
+                )?
+            }
+            AuthConnect(c) => {
+                let rewritten = rewrite_response_correlation_id(
+                    &c.response_channel,
+                    source_image_correlation_id,
+                );
+                self.handle_connect(
+                    c.correlation_id,
+                    c.response_stream_id,
+                    &rewritten,
+                    &c.encoded_credentials,
+                )?
+            }
             CloseSession(c) => {
                 self.sessions
                     .lock()
@@ -1084,24 +1196,60 @@ impl ArchiveServer {
                 self.handle_purge_recording(r.control_session_id, r.correlation_id, r.recording_id)
             }
             // ---- Replay lifecycle ----
-            Replay(r) => self.handle_start_replay(
-                r.control_session_id,
-                r.correlation_id,
-                r.recording_id,
-                r.position,
-                r.length,
-                &r.replay_channel,
-                r.replay_stream_id,
-            ),
-            BoundedReplay(r) => self.handle_start_replay(
-                r.control_session_id,
-                r.correlation_id,
-                r.recording_id,
-                r.position,
-                r.length,
-                &r.replay_channel,
-                r.replay_stream_id,
-            ),
+            Replay(r) => {
+                let cs_id = match self.resolve_replay_session(
+                    &r.replay_channel,
+                    r.replay_token,
+                    r.recording_id,
+                    r.control_session_id,
+                ) {
+                    Ok(cs) => cs,
+                    Err(msg) => {
+                        self.send_error(r.control_session_id, r.correlation_id, &msg);
+                        return Ok(());
+                    }
+                };
+                let ch = rewrite_response_correlation_id(
+                    &r.replay_channel,
+                    source_image_correlation_id,
+                );
+                self.handle_start_replay(
+                    cs_id,
+                    r.correlation_id,
+                    r.recording_id,
+                    r.position,
+                    r.length,
+                    &ch,
+                    r.replay_stream_id,
+                )
+            }
+            BoundedReplay(r) => {
+                let cs_id = match self.resolve_replay_session(
+                    &r.replay_channel,
+                    r.replay_token,
+                    r.recording_id,
+                    r.control_session_id,
+                ) {
+                    Ok(cs) => cs,
+                    Err(msg) => {
+                        self.send_error(r.control_session_id, r.correlation_id, &msg);
+                        return Ok(());
+                    }
+                };
+                let ch = rewrite_response_correlation_id(
+                    &r.replay_channel,
+                    source_image_correlation_id,
+                );
+                self.handle_start_replay(
+                    cs_id,
+                    r.correlation_id,
+                    r.recording_id,
+                    r.position,
+                    r.length,
+                    &ch,
+                    r.replay_stream_id,
+                )
+            }
             StopReplay(r) => {
                 self.handle_stop_replay(r.control_session_id, r.correlation_id, r.replay_session_id)
             }
@@ -1109,13 +1257,12 @@ impl ArchiveServer {
                 self.handle_stop_all_replays(r.control_session_id, r.correlation_id, r.recording_id)
             }
             ReplayToken(r) => {
-                // Replay tokens for response-channel replays — we don't
-                // gate replays on tokens, so accept and reply OK.
+                let token = self.allocate_replay_token(r.recording_id, r.control_session_id);
                 self.with_session_mut(r.control_session_id, |s| {
                     let _ = s.response_proxy.send_ok(
                         r.control_session_id,
                         r.correlation_id,
-                        r.recording_id,
+                        token,
                         0,
                     );
                 });
@@ -1228,14 +1375,23 @@ impl ArchiveServer {
         response_channel: &str,
         encoded_credentials: &[u8],
     ) -> ArchiveResult<()> {
+        // EXCLUSIVE publication: multiple Connects from the same
+        // client (typical when AeronCluster's ConsensusModule and
+        // ClusteredServiceContainer each open their own
+        // AeronArchive) target the same response channel URI but
+        // with different driver-allocated session ids per attempt.
+        // Aeron rejects shared add_publication on a channel+stream
+        // that already has a different session id; an exclusive
+        // publication sidesteps that by allocating its own log
+        // buffer per call.
         let pub_poller = self
             .aeron
-            .async_add_publication(
+            .async_add_exclusive_publication(
                 &response_channel.to_string().into_c_string(),
                 response_stream_id,
             )
             .map_err(|e| ArchiveError::generic(format!("response publication: {:?}", e)))?;
-        let publication: AeronPublication = {
+        let publication: rusteron_client::AeronExclusivePublication = {
             let start = Instant::now();
             loop {
                 match pub_poller.poll() {
@@ -1256,9 +1412,25 @@ impl ArchiveServer {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
+        // For response-mode control channels the driver-side pairing
+        // (RSP_SETUP from archive image to client driver, client
+        // driver creating the response image, client driver sending
+        // SMs back) takes one or more SM-timeout cycles before the
+        // publication's `is_connected` flips true. If we send OK
+        // before then, the frame is silently dropped. Java handles
+        // this via `AeronArchive.AsyncConnect`'s state machine; we
+        // record a `pending_connect_reply` and let the conductor's
+        // duty-cycle drive the eventual reply once the pub is up.
+        // Non-response-mode channels connect in microseconds — skip
+        // the deferral so the common path stays synchronous.
+        let is_response_mode = crate::uri::ChannelUri::parse(response_channel)
+            .map(|u| u.has_control_mode_response())
+            .unwrap_or(false);
+
         let control_session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let proxy =
-            ControlResponseProxy::new(ServerSidePub(RusteronControlPublication::new(publication)));
+        let proxy = ControlResponseProxy::new(ServerSidePub(
+            RusteronControlPublication::new_exclusive(publication),
+        ));
         // Run authenticator: on_connect_request → on_connected_session.
         let now_ms = now_ms();
         {
@@ -1279,25 +1451,50 @@ impl ArchiveServer {
             principal: Vec::new(),
             created_ms: now_ms,
             last_activity_ms: now_ms,
+            pending_connect_reply: None,
         };
+        // Helper: response-mode pubs need the SM-pairing window
+        // before send_*. If we're on that path, stash the reply for
+        // the conductor instead of sending immediately.
+        let defer_reply = is_response_mode && !entry.response_proxy.publication().is_connected();
+        let pending_deadline_ms =
+            now_ms + self.conductor.context.connect_timeout_ms.max(2_000);
         match decision {
             AuthDecision::Authenticate { principal } => {
                 entry.authenticated = true;
                 entry.principal = principal;
-                let _ = entry.response_proxy.send_ok(
-                    control_session_id,
-                    correlation_id,
-                    control_session_id,
-                    crate::version::PROTOCOL_SEMANTIC_VERSION,
-                );
+                if defer_reply {
+                    entry.pending_connect_reply = Some(PendingConnectReply {
+                        correlation_id,
+                        challenge: None,
+                        rejected: false,
+                        deadline_ms: pending_deadline_ms,
+                    });
+                } else {
+                    let _ = entry.response_proxy.send_ok(
+                        control_session_id,
+                        correlation_id,
+                        control_session_id,
+                        crate::version::PROTOCOL_SEMANTIC_VERSION,
+                    );
+                }
             }
             AuthDecision::Challenge { encoded_challenge } => {
-                let _ = entry.response_proxy.send_challenge(
-                    control_session_id,
-                    correlation_id,
-                    crate::version::PROTOCOL_SEMANTIC_VERSION,
-                    &encoded_challenge,
-                );
+                if defer_reply {
+                    entry.pending_connect_reply = Some(PendingConnectReply {
+                        correlation_id,
+                        challenge: Some(encoded_challenge),
+                        rejected: false,
+                        deadline_ms: pending_deadline_ms,
+                    });
+                } else {
+                    let _ = entry.response_proxy.send_challenge(
+                        control_session_id,
+                        correlation_id,
+                        crate::version::PROTOCOL_SEMANTIC_VERSION,
+                        &encoded_challenge,
+                    );
+                }
             }
             AuthDecision::Reject { reason } => {
                 let _ = entry.response_proxy.send_error(
@@ -1397,6 +1594,30 @@ impl ArchiveServer {
         auto_stop: bool,
         extend_recording_id: Option<i64>,
     ) {
+        self.handle_start_recording_inner(
+            cs_id,
+            cor_id,
+            channel,
+            original_channel,
+            stream_id,
+            auto_stop,
+            extend_recording_id,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_start_recording_inner(
+        &self,
+        cs_id: i64,
+        cor_id: i64,
+        channel: &str,
+        original_channel: &str,
+        stream_id: i32,
+        auto_stop: bool,
+        extend_recording_id: Option<i64>,
+        extend_resume_position: Option<i64>,
+    ) {
         // Storage-space safety check first (lock-free, no allocation
         // needed if we reject here).
         if let Some(usable) = available_disk_bytes(self.conductor.archive_dir()) {
@@ -1469,6 +1690,7 @@ impl ArchiveServer {
                 requesting_cs_id: cs_id,
                 requesting_cor_id: cor_id,
                 extending_recording_id: extend_recording_id,
+                extend_resume_position,
                 aeron_subscription: None,
                 images: Vec::new(),
                 bytes_recorded: 0,
@@ -1544,6 +1766,10 @@ impl ArchiveServer {
     ) {
         // Reset the catalog entry's session/stop fields and re-open a
         // recording subscription tied to the existing recording_id.
+        // Capture the pre-reset stop_position FIRST — `bind_image_to_recording`
+        // needs it to position the writer past the previously-archived
+        // bytes (without this the writer starts at 0 and overwrites
+        // history, which breaks cluster log recovery).
         let mut catalog = self.conductor.catalog.lock();
         if catalog.recording_descriptor_offset(recording_id) < 0 {
             drop(catalog);
@@ -1554,13 +1780,23 @@ impl ArchiveServer {
             });
             return;
         }
+        let resume_position = catalog
+            .recording_summary(recording_id)
+            .ok()
+            .and_then(|s| {
+                if s.stop_position == crate::error::NULL_VALUE {
+                    None
+                } else {
+                    Some(s.stop_position)
+                }
+            });
         if let Err(e) = catalog.extend_recording(recording_id, cs_id, cor_id, 0) {
             drop(catalog);
             self.send_error(cs_id, cor_id, &format!("extend_recording: {}", e));
             return;
         }
         drop(catalog);
-        self.handle_start_recording(
+        self.handle_start_recording_inner(
             cs_id,
             cor_id,
             channel,
@@ -1568,6 +1804,7 @@ impl ArchiveServer {
             stream_id,
             auto_stop,
             Some(recording_id),
+            resume_position,
         );
     }
 
@@ -1612,10 +1849,16 @@ impl ArchiveServer {
                 let _ = s.response_proxy.send_ok(cs_id, cor_id, subscription_id, 0);
             });
         } else {
+            // Java's AeronArchive.tryStopRecording calls
+            // `pollForResponseAllowingError`, which throws on response
+            // codes outside its small allow-list — SUBSCRIPTION_UNKNOWN
+            // is NOT in that list, so returning it crashes the cluster
+            // during teardown / recovery. Return OK with relevantId=0
+            // for an already-stopped subscription: the caller's
+            // intent was "make sure this subscription is stopped",
+            // which it already is.
             self.with_session_mut(cs_id, |s| {
-                let _ = s
-                    .response_proxy
-                    .send_subscription_unknown(cs_id, cor_id, subscription_id);
+                let _ = s.response_proxy.send_ok(cs_id, cor_id, 0, 0);
             });
         }
     }
@@ -1643,27 +1886,45 @@ impl ArchiveServer {
 
     fn handle_stop_recording_by_identity(&self, cs_id: i64, cor_id: i64, recording_id: i64) {
         let mut recordings = self.recordings.lock();
-        let mut found = false;
+        let mut found_active = false;
         for rec in recordings.iter_mut() {
             if rec.images.iter().any(|i| i.recording_id == recording_id) {
                 rec.stopped = true;
-                found = true;
+                found_active = true;
                 break;
             }
         }
         drop(recordings);
-        if found {
+        if found_active {
             self.recordings_stopped.fetch_add(1, Ordering::Relaxed);
             self.with_session_mut(cs_id, |s| {
                 let _ = s.response_proxy.send_ok(cs_id, cor_id, recording_id, 0);
             });
-        } else {
-            self.with_session_mut(cs_id, |s| {
+            return;
+        }
+        // Not an active recording — check the catalog. Java's
+        // ArchiveConductor returns OK (with relevantId=0) for a
+        // stop-recording-by-identity against a recording that's
+        // already-stopped-but-still-in-the-catalog. The cluster
+        // recovery path (`ConsensusModuleAgent.onStart`) relies on
+        // this: it calls tryStopRecordingByIdentity on every
+        // recording it knew about pre-snapshot, expecting RPC-OK
+        // even for ones that were stopped before the snapshot.
+        // Returning RECORDING_UNKNOWN here causes the cluster to
+        // throw ArchiveException → ClusterTerminationException →
+        // the recovery aborts.
+        let catalog = self.conductor.catalog.lock();
+        let exists = catalog.has_recording(recording_id);
+        drop(catalog);
+        self.with_session_mut(cs_id, |s| {
+            if exists {
+                let _ = s.response_proxy.send_ok(cs_id, cor_id, 0, 0);
+            } else {
                 let _ = s
                     .response_proxy
                     .send_recording_unknown(cs_id, cor_id, recording_id);
-            });
-        }
+            }
+        });
     }
 
     fn handle_truncate_recording(&self, cs_id: i64, cor_id: i64, recording_id: i64, position: i64) {
@@ -2067,38 +2328,32 @@ impl ArchiveServer {
                     "aeron:ipc?term-length=4m".into()
                 }
             });
-        let sep = if base_channel.contains('?') { '|' } else { '?' };
         // `replay_channel` is what the SOURCE archive publishes to. It
         // is the original base URI (with endpoint) plus an alias so the
         // source-side replay slot is uniquely keyed.
-        let replay_channel = format!(
-            "{}{}alias=replication-{}",
-            base_channel, sep, replication_id
-        );
+        let replay_channel = {
+            let mut u = crate::uri::ChannelUri::parse(&base_channel)
+                .expect("replication base channel must be a valid Aeron URI");
+            u.put("alias", format!("replication-{}", replication_id));
+            u.to_string()
+        };
         // `subscription_channel` is what the DST archive subscribes on.
         // For non-MDS it is identical to `replay_channel`. For MDS we
         // strip the endpoint and add tags + control-mode=manual; the
         // concrete endpoint is later added via `addDestination`.
         let subscription_channel = if is_mds {
-            let stripped = strip_param(&replay_channel, "endpoint");
-            let extras = [
-                ("control-mode".to_string(), "manual".to_string()),
-                (
-                    "tags".to_string(),
-                    format!(
-                        "{},{}",
-                        resolved_channel_tag_id, resolved_subscription_tag_id
-                    ),
+            let mut uri = crate::uri::ChannelUri::parse(&replay_channel)
+                .expect("replay_channel must be a valid Aeron URI");
+            uri.remove("endpoint");
+            uri.put("control-mode", "manual");
+            uri.put(
+                "tags",
+                format!(
+                    "{},{}",
+                    resolved_channel_tag_id, resolved_subscription_tag_id
                 ),
-            ];
-            let mut s = stripped;
-            for (k, v) in &extras {
-                s.push(if s.contains('?') { '|' } else { '?' });
-                s.push_str(k);
-                s.push('=');
-                s.push_str(v);
-            }
-            s
+            );
+            uri.to_string()
         } else {
             replay_channel.clone()
         };
@@ -2200,6 +2455,65 @@ impl ArchiveServer {
             });
         } else {
             self.send_error(cs_id, cor_id, "unknown replication id");
+        }
+    }
+
+    /// Process sessions that had their Connect reply deferred until
+    /// the response publication's driver-side pairing settled. On
+    /// each conductor cycle we check `is_connected()` (cheap — just
+    /// a counter read) and, when ready (or the deadline expires),
+    /// send the deferred OK / Challenge / Error.
+    fn drive_pending_connect_replies(&self) {
+        let now = now_ms();
+        let mut sessions = self.sessions.lock();
+        for s in sessions.iter_mut() {
+            let Some(pending) = s.pending_connect_reply.as_ref() else {
+                continue;
+            };
+            let pub_connected = s.response_proxy.publication().is_connected();
+            let timed_out = now >= pending.deadline_ms;
+            if !pub_connected && !timed_out {
+                continue;
+            }
+            let cs_id = s.control_session_id;
+            let cor_id = pending.correlation_id;
+            let challenge = pending.challenge.clone();
+            let rejected = pending.rejected;
+            // Take the pending slot before sending — borrow gymnastics.
+            s.pending_connect_reply = None;
+            if rejected {
+                let _ = s.response_proxy.send_error(
+                    cs_id,
+                    cor_id,
+                    crate::error::ErrorCode::AuthenticationRejected as i64,
+                    if timed_out && !pub_connected {
+                        "response-mode pairing timed out"
+                    } else {
+                        "authentication rejected"
+                    },
+                );
+            } else if let Some(challenge_bytes) = challenge {
+                let _ = s.response_proxy.send_challenge(
+                    cs_id,
+                    cor_id,
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
+                    &challenge_bytes,
+                );
+            } else {
+                let _ = s.response_proxy.send_ok(
+                    cs_id,
+                    cor_id,
+                    cs_id,
+                    crate::version::PROTOCOL_SEMANTIC_VERSION,
+                );
+            }
+            if !pub_connected {
+                log::warn!(
+                    "deferred connect reply: pub still not connected at deadline cs_id={} channel={}",
+                    cs_id,
+                    s.response_channel
+                );
+            }
         }
     }
 
@@ -2362,10 +2676,10 @@ impl ArchiveServer {
                         // (ReplicationSession.java line 314).
                         if r.is_mds {
                             r.replay_stream_id = desc.stream_id;
-                            r.replay_channel = append_channel_params(
-                                &r.replay_channel,
-                                &[("session-id", &desc.session_id.to_string())],
-                            );
+                            let mut uri = crate::uri::ChannelUri::parse(&r.replay_channel)
+                                .expect("replay_channel must be a valid Aeron URI");
+                            uri.put("session-id", desc.session_id.to_string());
+                            r.replay_channel = uri.to_string();
                             r.replay_destination = r.replay_channel.clone();
                         }
                         r.state = ReplicationFsmState::QuerySrcStopPosition;
@@ -2921,6 +3235,89 @@ impl ArchiveServer {
     // -------- Replay --------
 
     #[allow(clippy::too_many_arguments)]
+    /// Allocate a replay token for the (recording_id, control_session_id)
+    /// pair. Stores an entry in the token table valid until
+    /// `connect_timeout_ms` from now. Mirrors Java's
+    /// `ArchiveConductor.requestReplayToken`. Tokens are produced
+    /// by a per-server xorshift64 stream — unguessable across
+    /// archive instances.
+    fn allocate_replay_token(&self, recording_id: i64, control_session_id: i64) -> i64 {
+        // xorshift64*
+        let mut s = self.replay_token_rng.load(Ordering::Relaxed) as u64;
+        if s == 0 {
+            s = 0x_dead_beef_cafe_babe_u64;
+        }
+        s ^= s.wrapping_shl(13);
+        s ^= s.wrapping_shr(7);
+        s ^= s.wrapping_shl(17);
+        let token = s.wrapping_mul(0x_2545_F491_4F6C_DD1D) as i64;
+        self.replay_token_rng.store(s as i64, Ordering::Relaxed);
+        let deadline_ms = now_ms() + self.conductor.context.connect_timeout_ms.max(2_000);
+        self.replay_tokens.lock().insert(
+            token,
+            ReplayTokenEntry {
+                recording_id,
+                control_session_id,
+                deadline_ms,
+            },
+        );
+        // Lazy GC: prune expired entries on every allocation. A real
+        // implementation would do this off-band, but tokens are rare
+        // and the table never grows large.
+        let now = now_ms();
+        self.replay_tokens
+            .lock()
+            .retain(|_, e| e.deadline_ms > now);
+        token
+    }
+
+    /// For a Replay request:
+    ///   * If the URI has `control-mode=response` AND the request
+    ///     carries a token (`replay_token != NULL_VALUE` i.e. -1),
+    ///     look up the token. If valid, return the OWNING session;
+    ///     if invalid (expired / mismatched recording / unknown
+    ///     token), return Err with a Java-equivalent message.
+    ///   * Otherwise return the request's own `control_session_id`.
+    fn resolve_replay_session(
+        &self,
+        replay_channel: &str,
+        replay_token: i64,
+        recording_id: i64,
+        request_cs_id: i64,
+    ) -> Result<i64, String> {
+        const NULL_VALUE: i64 = -1;
+        let is_response_mode = crate::uri::ChannelUri::parse(replay_channel)
+            .map(|u| u.has_control_mode_response())
+            .unwrap_or(false);
+        if !is_response_mode || replay_token == NULL_VALUE {
+            return Ok(request_cs_id);
+        }
+        let mut tokens = self.replay_tokens.lock();
+        let entry = match tokens.remove(&replay_token) {
+            Some(e) => e,
+            None => {
+                return Err(format!(
+                    "Unknown session or token timeout for replayToken={}",
+                    replay_token
+                ))
+            }
+        };
+        let now = now_ms();
+        if entry.deadline_ms <= now {
+            return Err(format!(
+                "Unknown session or token timeout for replayToken={}",
+                replay_token
+            ));
+        }
+        if entry.recording_id != recording_id {
+            return Err(format!(
+                "Replay token recording_id mismatch: token={} requested={}",
+                entry.recording_id, recording_id
+            ));
+        }
+        Ok(entry.control_session_id)
+    }
+
     fn handle_start_replay(
         &self,
         cs_id: i64,
@@ -3026,22 +3423,62 @@ impl ArchiveServer {
         // Java's `(int)replaySessionId` recovers the publication session
         // id — see ArchiveConductor.java line 903 and
         // ReplicationSession.awaitImage line 750.
+        // Detect response-mode early. With response-mode the
+        // publication's session-id + term layout are negotiated via
+        // the request/response handshake; we MUST NOT pin them on
+        // the URI, AND the drive loop must use per-fragment `offer()`
+        // (so the publication writes its own header) instead of the
+        // `offer_block` fast path (which would copy the recording's
+        // original session-id into the wire and land in a parallel
+        // image).
+        let parsed_uri = crate::uri::ChannelUri::parse(replay_channel).ok();
+        let is_response_mode = parsed_uri
+            .as_ref()
+            .map(|u| u.has_control_mode_response())
+            .unwrap_or(false);
+        // Test knob: also turn on the per-fragment offer path for
+        // ordinary replay channels, so the offer path is exercised
+        // independently of Aeron's driver-side response-mode pairing
+        // (see `tests/system_replay_offer_path.rs`).
+        let force_offer_path = std::env::var("AERON_ARCHIVE_FORCE_OFFER_REPLAY")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let use_offer_path = is_response_mode || force_offer_path;
         let counter = self.next_replay_session_id.fetch_add(1, Ordering::Relaxed);
-        let publication_session_id = parse_session_id_param(replay_channel)
+        let publication_session_id = parsed_uri
+            .as_ref()
+            .and_then(|u| u.get("session-id").and_then(|v| v.parse::<i32>().ok()))
             .unwrap_or(counter as i32);
         let replay_session_id =
             (counter << 32) | (publication_session_id as u32 as i64);
-        let augmented_channel = append_channel_params(
-            replay_channel,
-            &[
-                ("init-term-id", &initial_term_id.to_string()),
-                ("term-id", &term_id_at_start.to_string()),
-                ("term-offset", &term_offset_at_start.to_string()),
-                ("term-length", &term_length.to_string()),
-                ("mtu", &mtu_length.to_string()),
-                ("session-id", &publication_session_id.to_string()),
-            ],
-        );
+        // For BOTH response-mode and the force-offer test path, do
+        // NOT pin term-id / term-offset / session-id on the URI —
+        // the publication picks its own and `offer()` advances them.
+        // Pinning them was correct for `offer_block` (frames carry
+        // the same headers) but is wrong for `offer` (publication
+        // writes its own headers; pinning leaves the publication
+        // believing it's at term_offset=0 even as it writes).
+        let augmented_channel = if use_offer_path {
+            let mut u = parsed_uri
+                .clone()
+                .unwrap_or_else(|| crate::uri::ChannelUri::parse(replay_channel).unwrap());
+            // mtu must match so the publication doesn't fragment our
+            // already-bounded payloads.
+            u.put("mtu", mtu_length.to_string());
+            u.to_string()
+        } else {
+            let mut u = parsed_uri
+                .clone()
+                .unwrap_or_else(|| crate::uri::ChannelUri::parse(replay_channel).unwrap());
+            u.put("init-term-id", initial_term_id.to_string());
+            u.put("term-id", term_id_at_start.to_string());
+            u.put("term-offset", term_offset_at_start.to_string());
+            u.put("term-length", term_length.to_string());
+            u.put("mtu", mtu_length.to_string());
+            u.put("session-id", publication_session_id.to_string());
+            u.to_string()
+        };
 
         // ---- Cap check + reservation -----------------------------------
         let active = self
@@ -3081,6 +3518,8 @@ impl ArchiveServer {
             publication_session_id,
             publication_stream_id: replay_stream_id,
             pending_padding: 0,
+            last_window_block_log: None,
+            use_offer_path,
         }));
         self.replays.lock().push(Arc::clone(&slot));
 
@@ -3285,7 +3724,30 @@ impl ArchiveServer {
                 publication.position_limit()
             };
             if publication_limit <= publication_position {
-                // No room — wait.
+                // No room — wait. Surface a periodic diagnostic when we
+                // stay blocked here (helps debug response-mode pairing
+                // hangs without spamming the log every cycle).
+                let now = std::time::Instant::now();
+                let mut last = r.last_window_block_log;
+                if last.is_none()
+                    || now.duration_since(last.unwrap_or(now))
+                        >= std::time::Duration::from_secs(5)
+                {
+                    let pub_connected = r
+                        .publication
+                        .as_ref()
+                        .map(|p| p.is_connected())
+                        .unwrap_or(false);
+                    log::debug!(
+                        "replay session={} blocked on pub window: position={} limit={} connected={}",
+                        r.replay_session_id,
+                        publication_position,
+                        publication_limit,
+                        pub_connected
+                    );
+                    last = Some(now);
+                    r.last_window_block_log = last;
+                }
                 continue;
             }
             let available_window = (publication_limit - publication_position) as usize;
@@ -3317,7 +3779,101 @@ impl ArchiveServer {
                 continue;
             }
 
-            // Walk frames; rewrite session_id / stream_id / term_id
+            // -------------------------------------------------------------
+            // Response-mode path: per-fragment `offer()`. The
+            // publication writes its own header (session-id / term
+            // layout from the response-mode handshake), so we slice
+            // each frame's payload out of the recording and offer it.
+            // We do NOT rewrite term_offset / bytes_remaining the way
+            // the offer_block path does — the publication does its
+            // own term-position bookkeeping internally.
+            if r.use_offer_path {
+                let mut batch_offset = 0usize;
+                let mut payload_bytes_sent = 0i64;
+                let mut abort_due_to_bp = false;
+                while batch_offset < bytes_read {
+                    if batch_offset + FRAME_HEADER_LENGTH > bytes_read {
+                        break;
+                    }
+                    let frame_len = i32::from_le_bytes(
+                        r.scratch[batch_offset..batch_offset + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    if frame_len <= 0 {
+                        break;
+                    }
+                    let aligned = align_up(frame_len as usize, FRAME_ALIGNMENT);
+                    if batch_offset + aligned > bytes_read {
+                        break;
+                    }
+                    let ft = i16::from_le_bytes(
+                        r.scratch[batch_offset + FRAME_TYPE_OFFSET
+                            ..batch_offset + FRAME_TYPE_OFFSET + 2]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    // Skip padding frames — the response-mode publication
+                    // is unbounded-term so there's nothing to align to.
+                    if ft != HDR_TYPE_DATA {
+                        batch_offset += aligned;
+                        payload_bytes_sent += aligned as i64;
+                        continue;
+                    }
+                    let payload_start = batch_offset + FRAME_HEADER_LENGTH;
+                    let payload_end =
+                        batch_offset + (frame_len as usize).max(FRAME_HEADER_LENGTH);
+                    let publication = r.publication.as_ref().unwrap();
+                    let result = publication.offer(
+                        &r.scratch[payload_start..payload_end],
+                        rusteron_client::Handlers::no_reserved_value_supplier_handler(),
+                    );
+                    if result < 0 {
+                        if matches!(result, -5 | -4) {
+                            log::warn!(
+                                "replay offer terminal result={} session={}",
+                                result,
+                                r.replay_session_id
+                            );
+                            r.done = true;
+                            any_drained = true;
+                            break;
+                        }
+                        abort_due_to_bp = true;
+                        break;
+                    }
+                    batch_offset += aligned;
+                    payload_bytes_sent += aligned as i64;
+                }
+                if payload_bytes_sent > 0 {
+                    r.bytes_remaining -= payload_bytes_sent;
+                    work += 1;
+                }
+                // ALWAYS wind back the tail we didn't fully consume —
+                // not just under back-pressure. The recording reader's
+                // `read()` honours OS short reads, so a 1 MiB request
+                // can come back as 524288 bytes; if that tail contains
+                // a partial frame (header but not full payload), we
+                // process the complete-frames prefix and wind the
+                // partial-frame suffix back so the next iteration
+                // re-reads it from its proper start. Without this the
+                // reader's position drifts past the partial frame and
+                // every subsequent read parses junk.
+                let unconsumed = bytes_read.saturating_sub(batch_offset);
+                if unconsumed > 0 {
+                    r.reader.wind_back(unconsumed as i64);
+                }
+                let _ = abort_due_to_bp;
+                if r.bytes_remaining <= 0 {
+                    r.done = true;
+                    any_drained = true;
+                }
+                continue;
+            }
+
+            // -------------------------------------------------------------
+            // offer_block fast path (non-response-mode replays). Walk
+            // frames; rewrite session_id / stream_id / term_id
             // in-place; stop at a padding frame or end of buffer.
             let term_id_now = compute_term_id_from_position(
                 r.reader.position() - bytes_read as i64,
@@ -3799,6 +4355,7 @@ fn replace_recording(rec: &mut RecordingState) -> RecordingState {
         requesting_cs_id: rec.requesting_cs_id,
         requesting_cor_id: rec.requesting_cor_id,
         extending_recording_id: rec.extending_recording_id,
+        extend_resume_position: rec.extend_resume_position,
         aeron_subscription: rec.aeron_subscription.take(),
         images: std::mem::take(&mut rec.images),
         bytes_recorded: rec.bytes_recorded,
@@ -3843,87 +4400,6 @@ fn compute_term_id_from_position(position: i64, term_length: i32, initial_term_i
 
 fn align_up(x: usize, align: usize) -> usize {
     (x + align - 1) & !(align - 1)
-}
-
-/// Append `params` to an Aeron channel URI, overriding any existing
-/// values for the same keys. We need to override because the term
-/// layout MUST match the recording — base channel `term-length=4m`
-/// would otherwise leave a publication with a different term length
-/// from the recording, breaking the offer_block frame-header checks.
-///
-/// Implementation: parse base URI into (scheme, params), update or
-/// insert each param, re-serialise.
-/// Strip a single `key=value` param out of an Aeron channel URI,
-/// preserving the rest. Used to build MDS subscription URIs (which
-/// must NOT carry an endpoint — the endpoint is added later via
-/// `addDestination`).
-fn strip_param(channel: &str, key: &str) -> String {
-    let q = match channel.find('?') {
-        Some(i) => i,
-        None => return channel.to_string(),
-    };
-    let scheme = &channel[..q];
-    let mut kept: Vec<&str> = Vec::new();
-    for kv in channel[q + 1..].split('|') {
-        if kv.is_empty() {
-            continue;
-        }
-        let k = kv.split_once('=').map(|(k, _)| k).unwrap_or(kv);
-        if k == key {
-            continue;
-        }
-        kept.push(kv);
-    }
-    if kept.is_empty() {
-        scheme.to_string()
-    } else {
-        format!("{}?{}", scheme, kept.join("|"))
-    }
-}
-
-fn parse_session_id_param(channel: &str) -> Option<i32> {
-    let q = channel.find('?')?;
-    for kv in channel[q + 1..].split('|') {
-        if let Some((k, v)) = kv.split_once('=') {
-            if k == "session-id" {
-                return v.parse::<i32>().ok();
-            }
-        }
-    }
-    None
-}
-
-fn append_channel_params(base: &str, params: &[(&str, &str)]) -> String {
-    let (scheme, existing_params_str) = match base.find('?') {
-        Some(i) => (&base[..i], &base[i + 1..]),
-        None => (base, ""),
-    };
-    let mut kvs: Vec<(String, String)> = existing_params_str
-        .split('|')
-        .filter(|s| !s.is_empty())
-        .map(|kv| {
-            if let Some((k, v)) = kv.split_once('=') {
-                (k.to_string(), v.to_string())
-            } else {
-                (kv.to_string(), String::new())
-            }
-        })
-        .collect();
-    for (k, v) in params {
-        if let Some(slot) = kvs.iter_mut().find(|(ek, _)| ek == k) {
-            slot.1 = (*v).to_string();
-        } else {
-            kvs.push((k.to_string(), v.to_string()));
-        }
-    }
-    let mut out = scheme.to_string();
-    for (i, (k, v)) in kvs.iter().enumerate() {
-        out.push(if i == 0 { '?' } else { '|' });
-        out.push_str(k);
-        out.push('=');
-        out.push_str(v);
-    }
-    out
 }
 
 fn bind_image_to_recording(
@@ -3974,7 +4450,14 @@ fn bind_image_to_recording(
         .catalog
         .lock()
         .recording_summary(recording_id)?;
-    let start_position = if summary.stop_position == crate::error::NULL_VALUE {
+    let start_position = if let Some(resume) = rec.extend_resume_position {
+        // Extending a previously-stopped recording: continue from
+        // the captured pre-reset stop_position. The catalog field
+        // itself has been zeroed (NULL_VALUE) so cluster recovery
+        // and `RecordingPositionRequest` see the recording as live
+        // again — but the writer must NOT roll back to position 0.
+        resume
+    } else if summary.stop_position == crate::error::NULL_VALUE {
         summary.start_position
     } else {
         summary.stop_position
@@ -4285,6 +4768,61 @@ const SPY_PREFIX: &str = "aeron-spy:";
 /// difference and what the gate-2 audit flagged. Already-spied
 /// channels are left alone; IPC channels are left alone; REMOTE on
 /// any scheme is left alone.
+/// Rewrite a replay channel's `response-correlation-id` from the
+/// client's subscription registration_id to the archive-local image
+/// correlation_id. Java does the equivalent in
+/// `ControlSessionAdapter.setupSessionAndChannelForReplay`
+/// (line 1129: `channelUri.put(RESPONSE_CORRELATION_ID_PARAM_NAME,
+/// Long.toString(imageCorrelationId))`).
+///
+/// Without this rewrite, the driver's `find_response_publication_image`
+/// (both C: `aeron_driver_conductor.c:2185` and Java: equivalent)
+/// fails because the param holds a value from the client's
+/// correlation_id space, not the local image space.
+///
+/// Pre-conditions for rewrite:
+///   * channel parses as an Aeron URI,
+///   * has `control-mode=response`,
+///   * source image correlation_id is a real value (we use
+///     `i64::MIN` as the "no source image" sentinel).
+///
+/// Other channels pass through verbatim.
+fn rewrite_response_correlation_id(channel: &str, source_image_correlation_id: i64) -> String {
+    if source_image_correlation_id == i64::MIN {
+        log::debug!(
+            "rewrite_response_correlation_id: skipped (no source image) channel={}",
+            channel
+        );
+        return channel.to_string();
+    }
+    let mut uri = match crate::uri::ChannelUri::parse(channel) {
+        Ok(u) => u,
+        Err(e) => {
+            log::debug!(
+                "rewrite_response_correlation_id: parse error {} channel={}",
+                e,
+                channel
+            );
+            return channel.to_string();
+        }
+    };
+    if !uri.has_control_mode_response() {
+        return channel.to_string();
+    }
+    uri.put(
+        "response-correlation-id",
+        source_image_correlation_id.to_string(),
+    );
+    let out = uri.to_string();
+    log::debug!(
+        "rewrite_response_correlation_id: image_id={} rewrote {} -> {}",
+        source_image_correlation_id,
+        channel,
+        out
+    );
+    out
+}
+
 fn effective_recording_channel(
     channel: &str,
     source_location: aeron_archive_codecs::messages::types::SourceLocation,
@@ -4293,17 +4831,25 @@ fn effective_recording_channel(
     if source_location != SourceLocation::Local {
         return channel.to_string();
     }
-    if channel.starts_with(SPY_PREFIX) {
-        return channel.to_string();
-    }
-    // Only UDP channels get spied; IPC channels are inherently local
-    // and don't have a publication-side spy concept.
-    let scheme_starts_at = channel.find("aeron:").unwrap_or(0);
-    let after_scheme = &channel[scheme_starts_at + "aeron:".len()..];
-    if after_scheme.starts_with("udp") {
-        format!("{}{}", SPY_PREFIX, channel)
-    } else {
-        channel.to_string()
+    // Use the typed parser so an already-spy channel is recognised
+    // even if the caller stitched it together with non-canonical
+    // whitespace, and so `aeron-spy:aeron:udp?...` is correctly
+    // distinguished from an `aeron:udp?...` that happens to contain
+    // the substring "spy" somewhere.
+    match crate::uri::ChannelUri::parse(channel) {
+        Ok(uri) => {
+            if uri.is_spy() {
+                channel.to_string()
+            } else if uri.media() == "udp" {
+                format!("{}{}", SPY_PREFIX, channel)
+            } else {
+                channel.to_string()
+            }
+        }
+        // Fall back to the raw string if we somehow received an
+        // unparseable channel — the caller's downstream code will
+        // surface the real error.
+        Err(_) => channel.to_string(),
     }
 }
 

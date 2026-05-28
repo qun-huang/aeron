@@ -7,6 +7,7 @@
 
 use crate::client::archive_proxy::ArchiveProxy;
 use crate::client::control_response_poller::{ControlResponseEvent, ControlResponsePoller};
+use crate::client::credentials_supplier::CredentialsSupplier;
 use crate::client::recording_descriptor_poller::RecordingDescriptorPoller;
 use crate::client::transport::{ControlPublication, FragmentSource};
 use crate::client::{ReplayParams, ReplicationParams};
@@ -14,6 +15,7 @@ use crate::error::{ArchiveError, ArchiveResult, ErrorCode};
 use aeron_archive_codecs::messages::types::SourceLocation;
 use aeron_archive_codecs::messages::ControlResponseCode;
 use aeron_archive_codecs::messages::RecordingDescriptor;
+use std::time::{Duration, Instant};
 
 /// Configuration knobs that shape how the facade interacts with the
 /// transport. Mirrors a slice of `AeronArchive.Context`.
@@ -52,6 +54,79 @@ impl<'a, P: ControlPublication + ?Sized, S: FragmentSource> AeronArchive<'a, P, 
             poller: ControlResponsePoller::new(),
             context,
             next_correlation_id: 1,
+        }
+    }
+
+    /// Drive the full client-side auth handshake against the
+    /// connected archive control session. Sends `AuthConnectRequest`
+    /// using the supplier's credentials; if the server replies with a
+    /// `Challenge`, sends `ChallengeResponse` using the supplier's
+    /// response. Returns the server-allocated `controlSessionId` on
+    /// success and stores it in `self.context.control_session_id`.
+    ///
+    /// `response_channel` / `response_stream_id` must match the
+    /// subscription that backs `response_source`.
+    ///
+    /// Mirrors the Java client logic in
+    /// `AeronArchive.AsyncConnect.poll()` (steps SEND_CONNECT_REQUEST
+    /// → AWAIT_CONNECT_RESPONSE → SEND_CHALLENGE_RESPONSE →
+    /// AWAIT_CHALLENGE_RESPONSE).
+    pub fn connect<C: CredentialsSupplier>(
+        &mut self,
+        response_channel: &str,
+        response_stream_id: i32,
+        version: i32,
+        client_info: &str,
+        mut supplier: C,
+    ) -> ArchiveResult<i64> {
+        let timeout = Duration::from_nanos(self.context.message_timeout_ns);
+        let cor_id = self.next_correlation_id();
+        let initial_creds = supplier.encoded_credentials();
+        let proxy = &mut self.proxy;
+        if !proxy.auth_connect(
+            response_channel,
+            response_stream_id,
+            cor_id,
+            version,
+            &initial_creds,
+            client_info,
+        )? {
+            return Err(ArchiveError::generic(
+                "publication backpressured sending AuthConnectRequest",
+            ));
+        }
+        let started = Instant::now();
+        loop {
+            if started.elapsed() > timeout {
+                return Err(ArchiveError::generic(
+                    "timed out waiting for AuthConnect response",
+                ));
+            }
+            self.poller.poll(self.response_source, 16);
+            while let Some(ev) = self.poller.take_next_event() {
+                match ev {
+                    ControlResponseEvent::Response(r) if r.correlation_id == cor_id => {
+                        if matches!(r.code, ControlResponseCode::Ok) {
+                            self.context.control_session_id = r.relevant_id;
+                            return Ok(r.relevant_id);
+                        }
+                        return Err(ArchiveError::coded(
+                            r.error_message.clone(),
+                            ErrorCode::from_int(r.relevant_id as i32),
+                        ));
+                    }
+                    ControlResponseEvent::Challenge(c) if c.correlation_id == cor_id => {
+                        let cs_id = c.control_session_id;
+                        let reply = supplier.on_challenge(&c.encoded_challenge);
+                        if !self.proxy.challenge_response(cs_id, cor_id, &reply)? {
+                            return Err(ArchiveError::generic(
+                                "publication backpressured sending ChallengeResponse",
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

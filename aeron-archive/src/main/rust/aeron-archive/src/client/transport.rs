@@ -39,6 +39,14 @@ pub trait ControlPublication: Send + Sync {
     fn max_payload_length(&self) -> usize {
         65504 // 64 KiB - frame header
     }
+
+    /// Whether the publication has at least one subscriber that has
+    /// acknowledged receipt (i.e. its `positionLimit > 0`).
+    /// Synchronous fixtures return `true` so existing callers keep
+    /// working; the rusteron-backed publication overrides this.
+    fn is_connected(&self) -> bool {
+        true
+    }
 }
 
 /// A source of binary fragments to feed pollers (corresponds to the
@@ -48,6 +56,27 @@ pub trait FragmentSource: Send + Sync {
     /// Drain up to `fragment_limit` fragments, calling `handler(fragment)` for
     /// each. Returns the number of fragments consumed.
     fn poll<F: FnMut(&[u8])>(&self, fragment_limit: usize, handler: F) -> usize;
+
+    /// Variant of `poll` that also surfaces the source-image
+    /// correlation_id for each fragment (driver-allocated on the
+    /// receiver side; identifies the publication_image the fragment
+    /// arrived on). Default impl forwards to `poll` and uses
+    /// `i64::MIN` as a "not known" sentinel so test fixtures keep
+    /// working without changes.
+    ///
+    /// The Aeron archive needs this for `control-mode=response`
+    /// replays: it must rewrite the replay channel's
+    /// `response-correlation-id` to the archive-local image
+    /// correlation_id before opening the response publication, or
+    /// the driver's image lookup (Java + C) will fail with
+    /// `image.correlationId not found`.
+    fn poll_with_image_id<F: FnMut(&[u8], i64)>(
+        &self,
+        fragment_limit: usize,
+        mut handler: F,
+    ) -> usize {
+        self.poll(fragment_limit, |b| handler(b, i64::MIN))
+    }
 }
 
 /// In-memory `ControlPublication` for tests — captures every offered

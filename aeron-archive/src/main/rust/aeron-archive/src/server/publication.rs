@@ -6,6 +6,14 @@ use parking_lot::Mutex;
 /// Trait abstraction over Aeron's `Publication::offer`.
 pub trait RecordingEventsPublication: Send + Sync {
     fn offer(&self, bytes: &[u8]) -> bool;
+    /// Whether the publication has at least one acknowledging
+    /// subscriber. Used by the conductor to know when a deferred
+    /// response-mode connect reply can be sent. Default `true` so
+    /// existing fixtures (which assume in-memory delivery) keep
+    /// working.
+    fn is_connected(&self) -> bool {
+        true
+    }
 }
 
 /// In-memory publication for tests — captures every offer.
@@ -57,5 +65,8 @@ impl<P: crate::client::ControlPublication + Send + Sync> RecordingEventsPublicat
 {
     fn offer(&self, bytes: &[u8]) -> bool {
         matches!(self.inner.offer(bytes), crate::client::OfferResult::Sent(_))
+    }
+    fn is_connected(&self) -> bool {
+        self.inner.is_connected()
     }
 }

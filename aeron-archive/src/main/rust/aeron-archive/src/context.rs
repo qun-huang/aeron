@@ -567,14 +567,27 @@ fn apply_java_property_with(
             }
         }
         "aeron.archive.authenticator.supplier" => {
-            if is_default_auth(value) || is_sample_auth(value) {
+            // Accept built-in FQCNs (DefaultAuthenticatorSupplier, Sample*)
+            // OR anything explicitly registered with
+            // `aeron_archive::server::register_authenticator` before
+            // this point. Operators who need to plug in their own
+            // Rust authenticator do so via the registry — same
+            // observable contract as Java's reflection, just static
+            // instead of dynamic.
+            if is_default_auth(value)
+                || is_sample_auth(value)
+                || crate::server::has_authenticator(value)
+            {
                 ctx.authenticator_supplier_name = Some(value.into());
             } else {
                 let msg = format!(
                     "aeron.archive.authenticator.supplier='{}' is not implemented in this \
-                     Rust port (only DefaultAuthenticatorSupplier-equivalent and Sample* \
-                     are accepted). Custom auth FQCNs require Java archive.",
-                    value
+                     Rust port (only DefaultAuthenticatorSupplier-equivalent, Sample*, or \
+                     names registered via aeron_archive::server::register_authenticator \
+                     are accepted). To register a custom Rust authenticator, call \
+                     register_authenticator(\"{}\", ||  Box::new(MyAuth::new())) before \
+                     starting the server.",
+                    value, value
                 );
                 if permissive {
                     log::warn!("{}", msg);
