@@ -118,6 +118,27 @@ impl ChannelUri {
         self.params.iter().any(|(k, _)| k == key)
     }
 
+    /// Java `ChannelUri.get(key, defaultValue)` — value for `key`, or
+    /// `default` when absent.
+    pub fn get_or<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.get(key).unwrap_or(default)
+    }
+
+    /// Iterate the param keys in insertion order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.params.iter().map(|(k, _)| k.as_str())
+    }
+
+    /// Number of params on this URI.
+    pub fn param_count(&self) -> usize {
+        self.params.len()
+    }
+
+    /// True when the URI carries no params (`aeron:udp` / `aeron:ipc`).
+    pub fn is_empty(&self) -> bool {
+        self.params.is_empty()
+    }
+
     /// Insert or overwrite a param, preserving insertion order for
     /// existing keys (new keys append at the end).
     pub fn put<V: Into<String>>(&mut self, key: &str, value: V) {
@@ -186,14 +207,6 @@ impl ChannelUri {
         self.get("control-mode") == Some(mode)
     }
 
-    /// Java `ChannelUri.replaceEndpointWildcardPort`. Takes a fully
-    /// resolved `host:port` endpoint and rewrites this URI's endpoint
-    /// port iff the existing endpoint ends in `:0` (or there is no
-    /// existing endpoint at all). Errors mirror Java's
-    /// `IllegalArgumentException`:
-    ///
-    ///   * resolved endpoint must contain a `:`
-    ///   * resolved endpoint must NOT itself end in `:0`
     /// Java `ChannelUri.forEachParameter(BiConsumer)`. Iterate in
     /// insertion order; each closure invocation gets `(key, value)`.
     pub fn for_each<F: FnMut(&str, &str)>(&self, mut f: F) {
@@ -245,6 +258,12 @@ impl ChannelUri {
         }
     }
 
+    /// Java `ChannelUri.replaceEndpointWildcardPort`. Takes a fully
+    /// resolved `host:port` endpoint and rewrites this URI's endpoint
+    /// port iff the existing endpoint ends in `:0` (or there is no
+    /// existing endpoint at all). Errors mirror Java's
+    /// `IllegalArgumentException`: the resolved endpoint must contain a
+    /// `:` and must NOT itself end in `:0`.
     pub fn replace_endpoint_wildcard_port(&mut self, resolved_endpoint: &str) -> Result<(), ParseError> {
         let port_sep = resolved_endpoint
             .rfind(':')
@@ -549,6 +568,21 @@ mod tests {
         let mut u = ChannelUri::parse("aeron:udp?endpoint=h:0").unwrap();
         assert!(u.replace_endpoint_wildcard_port("no-port-here").is_err());
         assert!(u.replace_endpoint_wildcard_port("h:0").is_err());
+    }
+
+    #[test]
+    fn get_or_keys_count_empty() {
+        let u = ChannelUri::parse("aeron:udp?endpoint=h:1|alias=a").unwrap();
+        assert_eq!(u.get_or("endpoint", "x"), "h:1");
+        assert_eq!(u.get_or("missing", "fallback"), "fallback");
+        assert_eq!(u.keys().collect::<Vec<_>>(), vec!["endpoint", "alias"]);
+        assert_eq!(u.param_count(), 2);
+        assert!(!u.is_empty());
+
+        let bare = ChannelUri::parse("aeron:ipc").unwrap();
+        assert_eq!(bare.param_count(), 0);
+        assert!(bare.is_empty());
+        assert_eq!(bare.get_or("anything", "d"), "d");
     }
 
     #[test]

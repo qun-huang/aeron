@@ -102,6 +102,21 @@ struct ReplayTokenEntry {
     deadline_ms: i64,
 }
 
+/// A Connect whose response publication is still being created by the
+/// driver. The conductor polls `poller` each duty cycle instead of
+/// blocking the dispatch thread on the ~100 ms driver round-trip
+/// (mirrors Java's `AeronArchive.AsyncConnect`). Once resolved, the
+/// session is built and the reply sent in `finish_connect`.
+struct PendingConnect {
+    poller: rusteron_client::AeronAsyncAddExclusivePublication,
+    control_session_id: i64,
+    correlation_id: i64,
+    response_stream_id: i32,
+    response_channel: String,
+    is_response_mode: bool,
+    deadline_ms: i64,
+}
+
 struct PendingConnectReply {
     correlation_id: i64,
     /// `Some(challenge_bytes)` when the authenticator asked for a
@@ -506,6 +521,62 @@ pub struct ArchiveServer {
     /// Tracks total operator-visible errors; spikes indicate a
     /// misbehaving client or a regression.
     control_errors_sent: AtomicI64,
+    /// Peak conductor duty-cycle time in nanoseconds (CnC counter 103).
+    conductor_max_cycle_ns: AtomicI64,
+    /// Peak single recorder `on_block` write time in ns (counter 105).
+    recorder_max_write_ns: AtomicI64,
+    /// Cumulative bytes written by the recorder (counter 106).
+    recorder_total_write_bytes: AtomicI64,
+    /// Cumulative recorder write time in ns (counter 107).
+    recorder_total_write_ns: AtomicI64,
+    /// Peak single replayer `read` time in ns (counter 108).
+    replayer_max_read_ns: AtomicI64,
+    /// Cumulative bytes read by the replayer (counter 109).
+    replayer_total_read_bytes: AtomicI64,
+    /// Cumulative replayer read time in ns (counter 110).
+    replayer_total_read_ns: AtomicI64,
+    /// Archive system counters published into the Aeron CnC counters
+    /// file (type ids 101/102/111/112) so `aeron-stat` and Java tools
+    /// observe live archive state. `None` when counter allocation
+    /// failed (non-fatal — the archive still runs). Refreshed each
+    /// conductor duty cycle by `refresh_system_counters`.
+    system_counters: SystemCounters,
+    /// Connects whose response publication is still being created by the
+    /// driver — polled each conductor duty cycle by
+    /// `drive_pending_connects` so the dispatch thread never blocks on
+    /// the driver round-trip.
+    pending_connects: Mutex<Vec<PendingConnect>>,
+}
+
+/// Holder for the archive's CnC system counters. Each is optional so a
+/// failed `add_counter` (e.g. counters file exhausted) degrades to "no
+/// counter" rather than aborting startup.
+#[derive(Default)]
+struct SystemCounters {
+    /// 101 — total control errors emitted.
+    errors: Option<AeronCounter>,
+    /// 102 — live control sessions.
+    control_sessions: Option<AeronCounter>,
+    /// 103 — peak conductor duty-cycle time (ns).
+    max_cycle_time: Option<AeronCounter>,
+    /// 104 — conductor cycle-time-threshold-exceeded count.
+    cycle_threshold_exceeded: Option<AeronCounter>,
+    /// 105 — peak recorder write time (ns).
+    recorder_max_write_time: Option<AeronCounter>,
+    /// 106 — cumulative recorder bytes written.
+    recorder_total_write_bytes: Option<AeronCounter>,
+    /// 107 — cumulative recorder write time (ns).
+    recorder_total_write_time: Option<AeronCounter>,
+    /// 108 — peak replayer read time (ns).
+    replayer_max_read_time: Option<AeronCounter>,
+    /// 109 — cumulative replayer bytes read.
+    replayer_total_read_bytes: Option<AeronCounter>,
+    /// 110 — cumulative replayer read time (ns).
+    replayer_total_read_time: Option<AeronCounter>,
+    /// 111 — live recording sessions.
+    recording_sessions: Option<AeronCounter>,
+    /// 112 — live replay sessions.
+    replay_sessions: Option<AeronCounter>,
 }
 
 // SAFETY: rusteron's `AeronPublication`, `AeronSubscription`,
@@ -681,6 +752,21 @@ impl ArchiveServer {
                 Some(s) if s.contains("Sample") => Box::new(SampleAuthenticator::new()),
                 _ => Box::new(ServerNullAuthenticator),
             };
+        // Publish the archive's system counters into the CnC counters
+        // file so `aeron-stat`/Java tools observe live state (type ids
+        // 101/102/111/112). Best-effort: a failed allocation degrades
+        // to "no counter" rather than aborting startup.
+        let archive_id = conductor.context.archive_id;
+        let threading_mode = format!("{:?}", conductor.context.threading_mode).to_uppercase();
+        let conductor_threshold_ns =
+            conductor.context.conductor_cycle_threshold_ms.max(0) * 1_000_000;
+        let system_counters = allocate_system_counters(
+            &aeron,
+            archive_id,
+            &threading_mode,
+            conductor_threshold_ns,
+        );
+
         // rusteron's `Aeron` handle wraps a refcounted C struct that's
         // safe to share across threads; the Rust binding doesn't tag it
         // `Sync`. We single-thread access on the duty cycle, so the lint
@@ -729,6 +815,15 @@ impl ArchiveServer {
             replays_stopped: AtomicI64::new(0),
             low_storage_rejections: AtomicI64::new(0),
             control_errors_sent: AtomicI64::new(0),
+            conductor_max_cycle_ns: AtomicI64::new(0),
+            recorder_max_write_ns: AtomicI64::new(0),
+            recorder_total_write_bytes: AtomicI64::new(0),
+            recorder_total_write_ns: AtomicI64::new(0),
+            replayer_max_read_ns: AtomicI64::new(0),
+            replayer_total_read_bytes: AtomicI64::new(0),
+            replayer_total_read_ns: AtomicI64::new(0),
+            system_counters,
+            pending_connects: Mutex::new(Vec::new()),
         }))
     }
 
@@ -903,6 +998,9 @@ impl ArchiveServer {
     fn timed_conductor_work(&self) -> ArchiveResult<usize> {
         let t0 = Instant::now();
         let res = self.conductor_work();
+        // CnC counter 103: peak conductor duty-cycle time in ns.
+        self.conductor_max_cycle_ns
+            .fetch_max(t0.elapsed().as_nanos() as i64, Ordering::Relaxed);
         self.note_cycle(
             t0,
             self.conductor.context.conductor_cycle_threshold_ms,
@@ -1007,11 +1105,16 @@ impl ArchiveServer {
             self.handle_request_with_source(&req, img_id)?;
             work += 1;
         }
+        // Finish Connects whose response publication has now been
+        // created by the driver (kicked off async in handle_connect).
+        self.drive_pending_connects();
         // Drive in-flight replications.
         self.drive_replications();
         // Drive deferred connect replies (response-mode sessions
         // waiting on driver-side SM pairing).
         self.drive_pending_connect_replies();
+        // Refresh CnC system counters (cheap; mmap stores).
+        self.refresh_system_counters();
         // Periodic session-liveness sweep.
         {
             let now = now_ms();
@@ -1094,6 +1197,10 @@ impl ArchiveServer {
                 self.sessions
                     .lock()
                     .retain(|s| s.control_session_id != c.control_session_id);
+                // Release any authenticator per-session state.
+                self.authenticator
+                    .read()
+                    .on_session_closed(c.control_session_id);
             }
             ChallengeResponse(c) => self.handle_challenge_response(
                 c.control_session_id,
@@ -1384,59 +1491,127 @@ impl ArchiveServer {
         // that already has a different session id; an exclusive
         // publication sidesteps that by allocating its own log
         // buffer per call.
-        let pub_poller = self
-            .aeron
-            .async_add_exclusive_publication(
-                &response_channel.to_string().into_c_string(),
-                response_stream_id,
-            )
-            .map_err(|e| ArchiveError::generic(format!("response publication: {:?}", e)))?;
-        let publication: rusteron_client::AeronExclusivePublication = {
-            let start = Instant::now();
-            loop {
-                match pub_poller.poll() {
-                    Ok(Some(p)) => break p,
-                    Ok(None) => {}
-                    Err(e) => {
-                        return Err(ArchiveError::generic(format!(
-                            "response publication poll: {:?}",
-                            e
-                        )))
-                    }
-                }
-                if start.elapsed() > Duration::from_secs(2) {
-                    return Err(ArchiveError::generic(
-                        "response publication did not become ready",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(5));
+        //
+        // The driver round-trip to create the publication takes ~100 ms;
+        // rather than block the single-threaded conductor on it, we kick
+        // off the async add and stash a `PendingConnect`. The conductor
+        // polls it each duty cycle (`drive_pending_connects`) and
+        // finishes the connect once the publication resolves — mirrors
+        // Java's `AeronArchive.AsyncConnect` state machine.
+        let pub_poller = match self.aeron.async_add_exclusive_publication(
+            &response_channel.to_string().into_c_string(),
+            response_stream_id,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                // Couldn't even enqueue the add — drop this connect
+                // rather than propagating (a single bad connect must
+                // not stop the conductor).
+                log::warn!(
+                    "connect: failed to start response publication add for channel={}: {:?}",
+                    response_channel,
+                    e
+                );
+                return Ok(());
             }
         };
-        // For response-mode control channels the driver-side pairing
-        // (RSP_SETUP from archive image to client driver, client
-        // driver creating the response image, client driver sending
-        // SMs back) takes one or more SM-timeout cycles before the
-        // publication's `is_connected` flips true. If we send OK
-        // before then, the frame is silently dropped. Java handles
-        // this via `AeronArchive.AsyncConnect`'s state machine; we
-        // record a `pending_connect_reply` and let the conductor's
-        // duty-cycle drive the eventual reply once the pub is up.
-        // Non-response-mode channels connect in microseconds — skip
-        // the deferral so the common path stays synchronous.
         let is_response_mode = crate::uri::ChannelUri::parse(response_channel)
             .map(|u| u.has_control_mode_response())
             .unwrap_or(false);
-
         let control_session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let now_ms = now_ms();
+        // Record credentials now (authenticator is keyed by session id).
+        // The matching `on_connected_session` decision is taken later in
+        // `finish_connect`, once the publication is ready — same ordering
+        // relative to the publication as the old synchronous path.
+        self.authenticator
+            .read()
+            .on_connect_request(control_session_id, encoded_credentials, now_ms);
+        let deadline_ms = now_ms + self.conductor.context.connect_timeout_ms.max(2_000);
+        self.pending_connects.lock().push(PendingConnect {
+            poller: pub_poller,
+            control_session_id,
+            correlation_id,
+            response_stream_id,
+            response_channel: response_channel.to_string(),
+            is_response_mode,
+            deadline_ms,
+        });
+        Ok(())
+    }
+
+    /// Poll in-flight Connects whose response publication is still being
+    /// created. Resolved ones are finished (`finish_connect`); ones that
+    /// error or exceed their deadline are dropped (the authenticator is
+    /// notified so no per-session state leaks).
+    fn drive_pending_connects(&self) {
+        let now = now_ms();
+        let mut resolved: Vec<(PendingConnect, rusteron_client::AeronExclusivePublication)> =
+            Vec::new();
+        let mut abandoned: Vec<i64> = Vec::new();
+        {
+            let mut pendings = self.pending_connects.lock();
+            let mut idx = 0;
+            while idx < pendings.len() {
+                match pendings[idx].poller.poll() {
+                    Ok(Some(p)) => {
+                        let pc = pendings.swap_remove(idx);
+                        resolved.push((pc, p));
+                        // swap_remove moved the last entry into `idx`;
+                        // don't advance.
+                    }
+                    Ok(None) => {
+                        if now >= pendings[idx].deadline_ms {
+                            let pc = pendings.swap_remove(idx);
+                            log::warn!(
+                                "connect: response publication did not become ready cs_id={} channel={} — dropping",
+                                pc.control_session_id,
+                                pc.response_channel
+                            );
+                            abandoned.push(pc.control_session_id);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    Err(e) => {
+                        let pc = pendings.swap_remove(idx);
+                        log::warn!(
+                            "connect: response publication poll error cs_id={} channel={}: {:?} — dropping",
+                            pc.control_session_id,
+                            pc.response_channel,
+                            e
+                        );
+                        abandoned.push(pc.control_session_id);
+                    }
+                }
+            }
+        }
+        if !abandoned.is_empty() {
+            let auth = self.authenticator.read();
+            for id in abandoned {
+                auth.on_session_closed(id);
+            }
+        }
+        for (pc, publication) in resolved {
+            self.finish_connect(pc, publication);
+        }
+    }
+
+    /// Build the control session and send the connect reply once the
+    /// response publication has been created. Runs the authenticator
+    /// `on_connected_session` decision (deferred from `handle_connect`).
+    fn finish_connect(
+        &self,
+        pc: PendingConnect,
+        publication: rusteron_client::AeronExclusivePublication,
+    ) {
+        let control_session_id = pc.control_session_id;
+        let correlation_id = pc.correlation_id;
+        let response_channel = pc.response_channel;
         let proxy = ControlResponseProxy::new(ServerSidePub(
             RusteronControlPublication::new_exclusive(publication),
         ));
-        // Run authenticator: on_connect_request → on_connected_session.
         let now_ms = now_ms();
-        {
-            let auth = self.authenticator.read();
-            auth.on_connect_request(control_session_id, encoded_credentials, now_ms);
-        }
         let decision = self
             .authenticator
             .read()
@@ -1445,8 +1620,8 @@ impl ArchiveServer {
         let mut entry = SessionEntry {
             control_session_id,
             response_proxy: proxy,
-            response_stream_id,
-            response_channel: response_channel.to_string(),
+            response_stream_id: pc.response_stream_id,
+            response_channel: response_channel.clone(),
             authenticated: false,
             principal: Vec::new(),
             created_ms: now_ms,
@@ -1456,7 +1631,7 @@ impl ArchiveServer {
         // Helper: response-mode pubs need the SM-pairing window
         // before send_*. If we're on that path, stash the reply for
         // the conductor instead of sending immediately.
-        let defer_reply = is_response_mode && !entry.response_proxy.publication().is_connected();
+        let defer_reply = pc.is_response_mode && !entry.response_proxy.publication().is_connected();
         let pending_deadline_ms =
             now_ms + self.conductor.context.connect_timeout_ms.max(2_000);
         match decision {
@@ -1503,20 +1678,22 @@ impl ArchiveServer {
                     crate::error::ErrorCode::AuthenticationRejected as i64,
                     &reason,
                 );
-                // Don't keep the rejected session.
+                // Don't keep the rejected session; release any
+                // authenticator per-session state.
+                self.authenticator.read().on_session_closed(control_session_id);
                 log::info!(
                     "ArchiveServer: connect rejected session_id={} reason={}",
                     control_session_id,
                     reason
                 );
-                return Ok(());
+                return;
             }
             AuthDecision::Pending => {
                 // Authenticator hasn't decided yet — keep the session and
-                // re-poll on subsequent duty cycles. (The duty-cycle
-                // re-poll path is below.)
+                // re-poll on subsequent duty cycles.
             }
         }
+        let response_stream_id = pc.response_stream_id;
         self.sessions.lock().push(entry);
         log::info!(
             "ArchiveServer: connect -> session_id={} response={} stream={}",
@@ -1524,7 +1701,6 @@ impl ArchiveServer {
             response_channel,
             response_stream_id
         );
-        Ok(())
     }
 
     fn handle_challenge_response(
@@ -2463,56 +2639,130 @@ impl ArchiveServer {
     /// each conductor cycle we check `is_connected()` (cheap — just
     /// a counter read) and, when ready (or the deadline expires),
     /// send the deferred OK / Challenge / Error.
+    /// Refresh the archive system counters (101/102/111/112) from live
+    /// state. Called once per conductor duty cycle. Each store is a
+    /// single write into the mmap'd CnC counter slot.
+    fn refresh_system_counters(&self) {
+        let sc = &self.system_counters;
+        if let Some(c) = sc.errors.as_ref() {
+            *c.addr() = self.control_errors_sent.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.control_sessions.as_ref() {
+            *c.addr() = self.sessions.lock().len() as i64;
+        }
+        if let Some(c) = sc.recording_sessions.as_ref() {
+            *c.addr() = self.recordings.lock().len() as i64;
+        }
+        if let Some(c) = sc.replay_sessions.as_ref() {
+            *c.addr() = self.active_replays.load(Ordering::Relaxed) as i64;
+        }
+        // Timing counters (ns / bytes), matching Java's recorder/replayer
+        // duty-cycle + throughput trackers.
+        if let Some(c) = sc.max_cycle_time.as_ref() {
+            *c.addr() = self.conductor_max_cycle_ns.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.cycle_threshold_exceeded.as_ref() {
+            *c.addr() = self.conductor_cycle_stalls.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.recorder_max_write_time.as_ref() {
+            *c.addr() = self.recorder_max_write_ns.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.recorder_total_write_bytes.as_ref() {
+            *c.addr() = self.recorder_total_write_bytes.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.recorder_total_write_time.as_ref() {
+            *c.addr() = self.recorder_total_write_ns.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.replayer_max_read_time.as_ref() {
+            *c.addr() = self.replayer_max_read_ns.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.replayer_total_read_bytes.as_ref() {
+            *c.addr() = self.replayer_total_read_bytes.load(Ordering::Relaxed);
+        }
+        if let Some(c) = sc.replayer_total_read_time.as_ref() {
+            *c.addr() = self.replayer_total_read_ns.load(Ordering::Relaxed);
+        }
+    }
+
     fn drive_pending_connect_replies(&self) {
         let now = now_ms();
-        let mut sessions = self.sessions.lock();
-        for s in sessions.iter_mut() {
-            let Some(pending) = s.pending_connect_reply.as_ref() else {
-                continue;
-            };
-            let pub_connected = s.response_proxy.publication().is_connected();
-            let timed_out = now >= pending.deadline_ms;
-            if !pub_connected && !timed_out {
-                continue;
+        // Sessions whose pairing never completed by the deadline — they
+        // get evicted (no leak) and the authenticator is notified.
+        let mut evict: Vec<i64> = Vec::new();
+        {
+            let mut sessions = self.sessions.lock();
+            for s in sessions.iter_mut() {
+                let Some(pending) = s.pending_connect_reply.as_ref() else {
+                    continue;
+                };
+                let pub_connected = s.response_proxy.publication().is_connected();
+                let timed_out = now >= pending.deadline_ms;
+                if !pub_connected && !timed_out {
+                    continue;
+                }
+                let cs_id = s.control_session_id;
+                let cor_id = pending.correlation_id;
+                let challenge = pending.challenge.clone();
+                let rejected = pending.rejected;
+                // Take the pending slot before sending — borrow gymnastics.
+                s.pending_connect_reply = None;
+                if rejected {
+                    let _ = s.response_proxy.send_error(
+                        cs_id,
+                        cor_id,
+                        crate::error::ErrorCode::AuthenticationRejected as i64,
+                        if timed_out && !pub_connected {
+                            "response-mode pairing timed out"
+                        } else {
+                            "authentication rejected"
+                        },
+                    );
+                } else if let Some(challenge_bytes) = challenge {
+                    let _ = s.response_proxy.send_challenge(
+                        cs_id,
+                        cor_id,
+                        crate::version::PROTOCOL_SEMANTIC_VERSION,
+                        &challenge_bytes,
+                    );
+                } else if timed_out && !pub_connected {
+                    // Deadline hit and the response publication never
+                    // paired — there's nobody to deliver an OK to. Send
+                    // a best-effort error (likely dropped) and mark the
+                    // session for eviction so it doesn't dangle until
+                    // the liveness sweep.
+                    let _ = s.response_proxy.send_error(
+                        cs_id,
+                        cor_id,
+                        crate::error::ErrorCode::Generic as i64,
+                        "response-mode pairing timed out",
+                    );
+                } else {
+                    let _ = s.response_proxy.send_ok(
+                        cs_id,
+                        cor_id,
+                        cs_id,
+                        crate::version::PROTOCOL_SEMANTIC_VERSION,
+                    );
+                }
+                if timed_out && !pub_connected {
+                    log::warn!(
+                        "deferred connect reply timed out: pub never connected cs_id={} channel={} — evicting",
+                        cs_id,
+                        s.response_channel
+                    );
+                    evict.push(cs_id);
+                }
             }
-            let cs_id = s.control_session_id;
-            let cor_id = pending.correlation_id;
-            let challenge = pending.challenge.clone();
-            let rejected = pending.rejected;
-            // Take the pending slot before sending — borrow gymnastics.
-            s.pending_connect_reply = None;
-            if rejected {
-                let _ = s.response_proxy.send_error(
-                    cs_id,
-                    cor_id,
-                    crate::error::ErrorCode::AuthenticationRejected as i64,
-                    if timed_out && !pub_connected {
-                        "response-mode pairing timed out"
-                    } else {
-                        "authentication rejected"
-                    },
-                );
-            } else if let Some(challenge_bytes) = challenge {
-                let _ = s.response_proxy.send_challenge(
-                    cs_id,
-                    cor_id,
-                    crate::version::PROTOCOL_SEMANTIC_VERSION,
-                    &challenge_bytes,
-                );
-            } else {
-                let _ = s.response_proxy.send_ok(
-                    cs_id,
-                    cor_id,
-                    cs_id,
-                    crate::version::PROTOCOL_SEMANTIC_VERSION,
-                );
+            if !evict.is_empty() {
+                sessions.retain(|s| !evict.contains(&s.control_session_id));
             }
-            if !pub_connected {
-                log::warn!(
-                    "deferred connect reply: pub still not connected at deadline cs_id={} channel={}",
-                    cs_id,
-                    s.response_channel
-                );
+        }
+        // Release authenticator state for evicted sessions (outside the
+        // sessions lock).
+        if !evict.is_empty() {
+            let auth = self.authenticator.read();
+            for id in &evict {
+                auth.on_session_closed(*id);
             }
         }
     }
@@ -2767,7 +3017,10 @@ impl ArchiveServer {
                     .find(|rec| rec.subscription_id == r.local_subscription_id)
                     .and_then(|rec| rec.aeron_subscription.clone());
                 match subscription_clone {
-                    None => return, // subscription not yet installed; try again next tick
+                    // subscription not yet installed; try again next tick
+                    // (nothing runs after this match, so falling through
+                    // is equivalent to an early return).
+                    None => {}
                     Some(sub) => {
                         if let Ok(uri_c) = std::ffi::CString::new(r.replay_destination.clone()) {
                             match rusteron_client::AeronAsyncDestination::aeron_subscription_async_add_destination(
@@ -3137,12 +3390,22 @@ impl ArchiveServer {
                 // segment-rollover) or accumulation across many
                 // recordings.
                 if bytes_this_iter > 0 {
-                    let elapsed_us = block_start.elapsed().as_micros() as i64;
+                    let elapsed = block_start.elapsed();
+                    let elapsed_us = elapsed.as_micros() as i64;
                     let cur = self.recorder_max_block_us.load(Ordering::Relaxed);
                     if elapsed_us > cur {
                         self.recorder_max_block_us
                             .fetch_max(elapsed_us, Ordering::Relaxed);
                     }
+                    // CnC counters 105/106/107: recorder write timing +
+                    // throughput, in ns / bytes to match Java.
+                    let elapsed_ns = elapsed.as_nanos() as i64;
+                    self.recorder_max_write_ns
+                        .fetch_max(elapsed_ns, Ordering::Relaxed);
+                    self.recorder_total_write_ns
+                        .fetch_add(elapsed_ns, Ordering::Relaxed);
+                    self.recorder_total_write_bytes
+                        .fetch_add(bytes_this_iter as i64, Ordering::Relaxed);
                 }
                 if let Some(e) = last_err {
                     log::warn!("recording write error: {}", e);
@@ -3242,16 +3505,20 @@ impl ArchiveServer {
     /// by a per-server xorshift64 stream — unguessable across
     /// archive instances.
     fn allocate_replay_token(&self, recording_id: i64, control_session_id: i64) -> i64 {
-        // xorshift64*
-        let mut s = self.replay_token_rng.load(Ordering::Relaxed) as u64;
-        if s == 0 {
-            s = 0x_dead_beef_cafe_babe_u64;
-        }
-        s ^= s.wrapping_shl(13);
-        s ^= s.wrapping_shr(7);
-        s ^= s.wrapping_shl(17);
+        // xorshift64* advanced with a CAS loop so concurrent allocators
+        // can't read-modify-write over each other (the dispatch is
+        // single-threaded today, but this keeps it correct if that
+        // ever changes). `fetch_update` returns the PREVIOUS value on
+        // success; we recompute our new state deterministically from it
+        // so the token is derived from the exact value we stored.
+        let prev = self
+            .replay_token_rng
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                Some(xorshift64(p as u64) as i64)
+            })
+            .expect("xorshift64 closure is infallible");
+        let s = xorshift64(prev as u64);
         let token = s.wrapping_mul(0x_2545_F491_4F6C_DD1D) as i64;
-        self.replay_token_rng.store(s as i64, Ordering::Relaxed);
         let deadline_ms = now_ms() + self.conductor.context.connect_timeout_ms.max(2_000);
         self.replay_tokens.lock().insert(
             token,
@@ -3354,6 +3621,29 @@ impl ArchiveServer {
             position
         };
         let is_active_source = summary.stop_position == crate::error::NULL_VALUE;
+        // EMPTY_RECORDING (Java ArchiveConductor.startReplay): a stopped
+        // recording with no bytes to replay from the requested position —
+        // i.e. the resolved replay length is zero (position == stop).
+        // Reject with the typed code so clients that switch on
+        // EMPTY_RECORDING match Java. `position > stop` is a different
+        // error (INVALID_POSITION) and is left to RecordingReader::open;
+        // the active-source / live-edge path is excluded (data may be
+        // arriving).
+        if !is_active_source && actual_position == summary.stop_position {
+            self.control_errors_sent.fetch_add(1, Ordering::Relaxed);
+            self.with_session_mut(cs_id, |s| {
+                let _ = s.response_proxy.send_error(
+                    cs_id,
+                    cor_id,
+                    crate::error::ErrorCode::EmptyRecording as i64,
+                    &format!(
+                        "no data to replay: recordingId={} position={} stopPosition={}",
+                        recording_id, actual_position, summary.stop_position
+                    ),
+                );
+            });
+            return;
+        }
         let unbounded_live = length < 0 && is_active_source;
         let stop = if is_active_source {
             if length < 0 {
@@ -3638,7 +3928,18 @@ impl ArchiveServer {
                     .send_ok(cs_id, cor_id, replay_session_id, 0);
             });
         } else {
-            self.send_error(cs_id, cor_id, "unknown replay session");
+            // Java throws ArchiveException(UNKNOWN_REPLAY) here
+            // (ArchiveConductor.stopReplay). Emit the typed code so
+            // clients that switch on it behave the same.
+            self.control_errors_sent.fetch_add(1, Ordering::Relaxed);
+            self.with_session_mut(cs_id, |s| {
+                let _ = s.response_proxy.send_error(
+                    cs_id,
+                    cor_id,
+                    crate::error::ErrorCode::UnknownReplay as i64,
+                    &format!("unknown replay session: {}", replay_session_id),
+                );
+            });
         }
     }
 
@@ -3766,6 +4067,7 @@ impl ArchiveServer {
             if r.scratch.len() < read_limit {
                 r.scratch.resize(read_limit, 0);
             }
+            let read_start = Instant::now();
             let bytes_read = match r.reader.read(&mut r.scratch[..read_limit]) {
                 Ok(n) => n,
                 Err(e) => {
@@ -3778,6 +4080,13 @@ impl ArchiveServer {
             if bytes_read == 0 {
                 continue;
             }
+            // CnC counters 108/109/110: replayer read timing + throughput
+            // (ns / bytes), matching Java's replayer trackers.
+            let read_ns = read_start.elapsed().as_nanos() as i64;
+            self.replayer_max_read_ns.fetch_max(read_ns, Ordering::Relaxed);
+            self.replayer_total_read_ns.fetch_add(read_ns, Ordering::Relaxed);
+            self.replayer_total_read_bytes
+                .fetch_add(bytes_read as i64, Ordering::Relaxed);
 
             // -------------------------------------------------------------
             // Response-mode path: per-fragment `offer()`. The
@@ -4307,24 +4616,36 @@ impl ArchiveServer {
             return;
         }
         let deadline = now_ms() - timeout;
-        let mut sessions = self.sessions.lock();
-        sessions.retain(|s| {
-            if s.authenticated {
-                // Authenticated → keep until explicit Close.
-                return true;
+        let mut evicted: Vec<i64> = Vec::new();
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|s| {
+                if s.authenticated {
+                    // Authenticated → keep until explicit Close.
+                    return true;
+                }
+                if s.last_activity_ms >= deadline {
+                    true
+                } else {
+                    log::info!(
+                        "evicting timed-out unauthenticated session {} (idle for {} ms, limit {} ms)",
+                        s.control_session_id,
+                        now_ms() - s.last_activity_ms,
+                        timeout
+                    );
+                    evicted.push(s.control_session_id);
+                    false
+                }
+            });
+        }
+        // Release authenticator per-session state for evicted sessions
+        // (outside the sessions lock to avoid nested locking).
+        if !evicted.is_empty() {
+            let auth = self.authenticator.read();
+            for id in evicted {
+                auth.on_session_closed(id);
             }
-            if s.last_activity_ms >= deadline {
-                true
-            } else {
-                log::info!(
-                    "evicting timed-out unauthenticated session {} (idle for {} ms, limit {} ms)",
-                    s.control_session_id,
-                    now_ms() - s.last_activity_ms,
-                    timeout
-                );
-                false
-            }
-        });
+        }
     }
 }
 
@@ -4392,6 +4713,19 @@ const FRAME_ALIGNMENT: usize = 32;
 /// Compute the term id at `position` given a publication with
 /// `initial_term_id` and `term_length` (matching
 /// `LogBufferDescriptor.computeTermIdFromPosition`).
+/// One step of xorshift64 (Marsaglia). Zero state is steered to a
+/// fixed non-zero seed so the generator never gets stuck at 0.
+#[inline]
+fn xorshift64(mut s: u64) -> u64 {
+    if s == 0 {
+        s = 0x_dead_beef_cafe_babe_u64;
+    }
+    s ^= s.wrapping_shl(13);
+    s ^= s.wrapping_shr(7);
+    s ^= s.wrapping_shl(17);
+    s
+}
+
 fn compute_term_id_from_position(position: i64, term_length: i32, initial_term_id: i32) -> i32 {
     let position_bits_to_shift = (term_length as u32).trailing_zeros() as i64;
     let term_count = (position >> position_bits_to_shift) as i32;
@@ -4450,6 +4784,49 @@ fn bind_image_to_recording(
         .catalog
         .lock()
         .recording_summary(recording_id)?;
+
+    // INVALID_EXTENSION (Java ArchiveConductor.validateImageForExtendRecording):
+    // when extending an existing recording, the incoming image's term
+    // layout MUST match the recording it continues. A mismatch means
+    // the replayed/extended stream can't be appended coherently, so
+    // reject with the typed code instead of silently corrupting the
+    // segment files. Only checked on the first image of an extend bind.
+    let is_extend_bind =
+        rec.images.is_empty() && rec.extending_recording_id == Some(recording_id);
+    if is_extend_bind {
+        let mismatch = if initial_term_id != summary.initial_term_id {
+            Some(format!(
+                "image.initialTermId={} != rec.initialTermId={}",
+                initial_term_id, summary.initial_term_id
+            ))
+        } else if term_buffer_length != summary.term_buffer_length {
+            Some(format!(
+                "image.termBufferLength={} != rec.termBufferLength={}",
+                term_buffer_length, summary.term_buffer_length
+            ))
+        } else if mtu_length != summary.mtu_length {
+            Some(format!(
+                "image.mtuLength={} != rec.mtuLength={}",
+                mtu_length, summary.mtu_length
+            ))
+        } else {
+            None
+        };
+        if let Some(detail) = mismatch {
+            let msg = format!("cannot extend recording {}: {}", recording_id, detail);
+            server.control_errors_sent.fetch_add(1, Ordering::Relaxed);
+            server.with_session_mut(rec.requesting_cs_id, |s| {
+                let _ = s.response_proxy.send_error(
+                    rec.requesting_cs_id,
+                    rec.requesting_cor_id,
+                    crate::error::ErrorCode::InvalidExtension as i64,
+                    &msg,
+                );
+            });
+            return Err(ArchiveError::coded(msg, crate::error::ErrorCode::InvalidExtension));
+        }
+    }
+
     let start_position = if let Some(resume) = rec.extend_resume_position {
         // Extending a previously-stopped recording: continue from
         // the captured pre-reset stop_position. The catalog field
@@ -4537,6 +4914,83 @@ fn bind_image_to_recording(
         );
     });
     Ok(())
+}
+
+/// Allocate the four archive system counters (101/102/111/112) into the
+/// Aeron CnC counters file. Each is independently optional so a single
+/// failed allocation doesn't take down the others or startup.
+fn allocate_system_counters(
+    aeron: &Aeron,
+    archive_id: i64,
+    threading_mode: &str,
+    conductor_threshold_ns: i64,
+) -> SystemCounters {
+    use crate::status::archive_counters as ac;
+    let key = ac::encode_key(archive_id);
+    // `label` is owned so the timing counters (whose labels embed the
+    // threading mode / threshold) can be built per-call.
+    let mk = |type_id: i32, label: String| -> Option<AeronCounter> {
+        aeron
+            .add_counter(type_id, &key, &label, Duration::from_secs(2))
+            .map_err(|e| {
+                log::warn!("failed to allocate archive counter type_id={}: {:?}", type_id, e);
+                e
+            })
+            .ok()
+    };
+    // Count/identity counters use the `"<name> - archiveId=<id>"` label.
+    let mk_named =
+        |type_id: i32, name: &str| mk(type_id, ac::counter_label(name, archive_id));
+    SystemCounters {
+        errors: mk_named(ac::ARCHIVE_ERROR_COUNT_TYPE_ID, ac::ARCHIVE_ERRORS_NAME),
+        control_sessions: mk_named(
+            ac::ARCHIVE_CONTROL_SESSIONS_TYPE_ID,
+            ac::ARCHIVE_CONTROL_SESSIONS_NAME,
+        ),
+        max_cycle_time: mk(
+            ac::ARCHIVE_MAX_CYCLE_TIME_TYPE_ID,
+            ac::counter_label(&ac::conductor_max_cycle_time_name(threading_mode), archive_id),
+        ),
+        cycle_threshold_exceeded: mk(
+            ac::ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
+            ac::counter_label(
+                &ac::conductor_threshold_exceeded_name(conductor_threshold_ns, threading_mode),
+                archive_id,
+            ),
+        ),
+        recorder_max_write_time: mk_named(
+            ac::ARCHIVE_RECORDER_MAX_WRITE_TIME_TYPE_ID,
+            ac::ARCHIVE_RECORDER_MAX_WRITE_TIME_NAME,
+        ),
+        recorder_total_write_bytes: mk_named(
+            ac::ARCHIVE_RECORDER_TOTAL_WRITE_BYTES_TYPE_ID,
+            ac::ARCHIVE_RECORDER_TOTAL_WRITE_BYTES_NAME,
+        ),
+        recorder_total_write_time: mk_named(
+            ac::ARCHIVE_RECORDER_TOTAL_WRITE_TIME_TYPE_ID,
+            ac::ARCHIVE_RECORDER_TOTAL_WRITE_TIME_NAME,
+        ),
+        replayer_max_read_time: mk_named(
+            ac::ARCHIVE_REPLAYER_MAX_READ_TIME_TYPE_ID,
+            ac::ARCHIVE_REPLAYER_MAX_READ_TIME_NAME,
+        ),
+        replayer_total_read_bytes: mk_named(
+            ac::ARCHIVE_REPLAYER_TOTAL_READ_BYTES_TYPE_ID,
+            ac::ARCHIVE_REPLAYER_TOTAL_READ_BYTES_NAME,
+        ),
+        replayer_total_read_time: mk_named(
+            ac::ARCHIVE_REPLAYER_TOTAL_READ_TIME_TYPE_ID,
+            ac::ARCHIVE_REPLAYER_TOTAL_READ_TIME_NAME,
+        ),
+        recording_sessions: mk_named(
+            ac::ARCHIVE_RECORDING_SESSION_COUNT_TYPE_ID,
+            ac::ARCHIVE_RECORDING_SESSIONS_NAME,
+        ),
+        replay_sessions: mk_named(
+            ac::ARCHIVE_REPLAY_SESSION_COUNT_TYPE_ID,
+            ac::ARCHIVE_REPLAY_SESSIONS_NAME,
+        ),
+    }
 }
 
 /// Create a `RecordingPos` (type id 100) counter that exposes live
@@ -4885,6 +5339,59 @@ mod channel_helpers_tests {
             effective_recording_channel("aeron-spy:aeron:udp?endpoint=h:1", SourceLocation::Local),
             "aeron-spy:aeron:udp?endpoint=h:1"
         );
+    }
+}
+
+#[cfg(test)]
+mod offset_arithmetic_tests {
+    use super::{compute_term_id_from_position, xorshift64};
+
+    #[test]
+    fn term_id_from_position_basic() {
+        let term = 64 * 1024; // position_bits_to_shift = 16
+                              // position 0 → initial_term_id.
+        assert_eq!(compute_term_id_from_position(0, term, 7), 7);
+        // one term in → initial + 1.
+        assert_eq!(compute_term_id_from_position(term as i64, term, 7), 8);
+        // 5 terms in.
+        assert_eq!(compute_term_id_from_position(5 * term as i64, term, 7), 12);
+    }
+
+    #[test]
+    fn term_id_from_position_wraps_at_i32_boundary() {
+        // initial_term_id near i32::MAX must wrap (mirrors Java's
+        // (int)(termCount + initialTermId) using wrapping_add).
+        let term = 64 * 1024;
+        let init = i32::MAX - 1; // 2147483646
+                                 // +1 term → i32::MAX
+        assert_eq!(compute_term_id_from_position(term as i64, term, init), i32::MAX);
+        // +2 terms → wraps to i32::MIN.
+        assert_eq!(
+            compute_term_id_from_position(2 * term as i64, term, init),
+            i32::MIN
+        );
+        // +3 terms → i32::MIN + 1.
+        assert_eq!(
+            compute_term_id_from_position(3 * term as i64, term, init),
+            i32::MIN + 1
+        );
+    }
+
+    #[test]
+    fn xorshift64_never_sticks_at_zero_and_is_deterministic() {
+        // Zero state is steered to a fixed non-zero seed.
+        assert_ne!(xorshift64(0), 0);
+        // Deterministic: same input → same output (needed because
+        // allocate_replay_token recomputes the new state from the
+        // fetch_update'd previous value).
+        assert_eq!(xorshift64(12345), xorshift64(12345));
+        // A short stream produces distinct values (no immediate cycle).
+        let a = xorshift64(1);
+        let b = xorshift64(a);
+        let c = xorshift64(b);
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
     }
 }
 

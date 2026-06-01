@@ -45,6 +45,14 @@ pub trait Authenticator: Send + Sync {
     /// Called every duty cycle while the session is in the "challenged,
     /// awaiting response" state.
     fn on_challenged_session(&self, session_id: i64, now_ms: i64) -> AuthDecision;
+
+    /// Called when a control session is torn down (closed by the client,
+    /// evicted by the liveness sweep, or abandoned after a connect
+    /// timeout). Lets stateful authenticators release any per-session
+    /// bookkeeping so it can't leak for sessions that were challenged
+    /// but never reached a terminal decision. Default: no-op (stateless
+    /// authenticators like `NullAuthenticator` need nothing).
+    fn on_session_closed(&self, _session_id: i64) {}
 }
 
 /// `NullAuthenticator` — accepts every connect.
@@ -94,6 +102,13 @@ impl SampleAuthenticator {
 
     fn principal_bytes() -> Vec<u8> {
         PRINCIPAL.as_bytes().to_vec()
+    }
+
+    /// Number of sessions currently tracked. Test-only — used to prove
+    /// the on_session_closed GC actually releases entries.
+    #[cfg(test)]
+    pub fn tracked_session_count(&self) -> usize {
+        self.state.lock().len()
     }
 }
 
@@ -168,6 +183,14 @@ impl Authenticator for SampleAuthenticator {
             None => AuthDecision::Pending,
         }
     }
+
+    fn on_session_closed(&self, session_id: i64) {
+        // Drop any lingering per-session state. Without this, a session
+        // that was challenged but never sent a ChallengeResponse (so it
+        // never hit the Authenticated/Reject branches that remove the
+        // entry) would leak its HashMap slot forever.
+        self.state.lock().remove(&session_id);
+    }
 }
 
 #[cfg(test)]
@@ -229,5 +252,29 @@ mod tests {
             AuthDecision::Reject { .. } => {}
             other => panic!("expected Reject, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn challenged_then_closed_session_is_gced() {
+        let a = SampleAuthenticator::new();
+        // Session is challenged but never answers — leaves a tracked
+        // entry stuck in the Challenge state.
+        a.on_connect_request(7, b"admin:adminC", 0);
+        let _ = a.on_connected_session(7, 0); // issues Challenge, keeps entry
+        assert_eq!(a.tracked_session_count(), 1);
+        // Session torn down → entry must be released.
+        a.on_session_closed(7);
+        assert_eq!(a.tracked_session_count(), 0);
+    }
+
+    #[test]
+    fn on_session_closed_is_idempotent_and_safe_for_unknown() {
+        let a = SampleAuthenticator::new();
+        // Closing an unknown session is a harmless no-op.
+        a.on_session_closed(999);
+        assert_eq!(a.tracked_session_count(), 0);
+        // NullAuthenticator's default hook is also a harmless no-op.
+        let n = NullAuthenticator;
+        n.on_session_closed(1);
     }
 }

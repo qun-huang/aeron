@@ -203,6 +203,55 @@ mod tests {
     }
 
     #[test]
+    fn reads_across_multiple_segments_from_nonzero_start() {
+        // Extended-recording shape: the recording starts at a non-zero,
+        // segment-aligned position and spans several segment files.
+        // Exercises segment_file_base_position with start != 0 on the
+        // read path (item 16 — offset arithmetic across boundaries).
+        let dir = tempdir().unwrap();
+        let term = 64 * 1024;
+        let seg = 128 * 1024;
+        let start = 128 * 1024; // one full segment in, segment-aligned
+        let mut w = RecordingWriter::new(9, start, start, term, seg, dir.path(), None, 0);
+        w.init().unwrap();
+        // 10 × 32 KiB frames = 320 KiB → from base 128K reaches 448K,
+        // crossing the 256K and 384K boundaries (3 segment files).
+        let frame = build_data_frame(&vec![0xAB; 32 * 1024 - HEADER_LENGTH], 0, 0, 0);
+        for _ in 0..10 {
+            w.on_block(&frame, 0, frame.len(), 0, 0).unwrap();
+        }
+        let stop = w.position();
+        w.close().unwrap();
+        assert_eq!(stop, start + 320 * 1024, "writer position after 320 KiB");
+
+        // Confirm 3 distinct segment files were produced.
+        let segs: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".rec"))
+            .collect();
+        assert!(
+            segs.len() >= 3,
+            "expected >=3 segment files, got {}",
+            segs.len()
+        );
+
+        let mut r = RecordingReader::open(9, dir.path(), start, stop, start, term, seg).unwrap();
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 17 * 1024]; // odd size → forces mid-segment splits
+        loop {
+            let n = r.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            // Every byte read is the payload pattern or a frame header.
+            total += n;
+        }
+        assert_eq!(total, 320 * 1024, "read back exactly what was written");
+        assert_eq!(r.position(), stop);
+    }
+
+    #[test]
     fn rejects_out_of_range_replay_position() {
         let dir = tempdir().unwrap();
         match RecordingReader::open(7, dir.path(), 100, 200, 50, 64 * 1024, 128 * 1024) {

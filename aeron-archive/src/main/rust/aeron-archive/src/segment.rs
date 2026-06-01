@@ -145,6 +145,49 @@ mod tests {
     }
 
     #[test]
+    fn segment_base_position_non_zero_start_spans_segments() {
+        // term=64K, segment=128K (2 terms per segment). Start mid-way
+        // through the second term of the recording.
+        let term = 64 * 1024;
+        let seg = 128 * 1024;
+        let start = 64 * 1024 + 1000; // start_term_base = 64K
+        // Same term as start → base is the start's term base (64K).
+        assert_eq!(segment_file_base_position(start, start, term, seg), 64 * 1024);
+        // Advance one full segment from the start term base.
+        assert_eq!(
+            segment_file_base_position(start, 64 * 1024 + seg as i64, term, seg),
+            64 * 1024 + seg as i64
+        );
+        // Advance three segments.
+        let p = 64 * 1024 + 3 * seg as i64 + 17 * 1024;
+        assert_eq!(
+            segment_file_base_position(start, p, term, seg),
+            64 * 1024 + 3 * seg as i64
+        );
+    }
+
+    #[test]
+    fn segment_base_position_near_i64_max_no_overflow() {
+        // Positions near i64::MAX must not overflow the arithmetic.
+        let term = 1 << 20; // 1 MiB
+        let seg = 1 << 24; // 16 MiB
+        // Largest segment-aligned position below i64::MAX.
+        let seg_mask = (seg - 1) as i64;
+        let aligned = i64::MAX - (i64::MAX & seg_mask) - seg as i64;
+        // start at 0 → base position is `aligned` for any position in
+        // [aligned, aligned+seg).
+        assert_eq!(segment_file_base_position(0, aligned, term, seg), aligned);
+        assert_eq!(
+            segment_file_base_position(0, aligned + 123, term, seg),
+            aligned
+        );
+        // result is always <= position and segment-aligned.
+        let base = segment_file_base_position(0, aligned + 123, term, seg);
+        assert!(base <= aligned + 123);
+        assert_eq!(base & seg_mask, 0);
+    }
+
+    #[test]
     fn align_helpers() {
         assert_eq!(align(0, 32), 0);
         assert_eq!(align(1, 32), 32);
