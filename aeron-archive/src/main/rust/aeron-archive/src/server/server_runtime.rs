@@ -760,12 +760,8 @@ impl ArchiveServer {
         let threading_mode = format!("{:?}", conductor.context.threading_mode).to_uppercase();
         let conductor_threshold_ns =
             conductor.context.conductor_cycle_threshold_ms.max(0) * 1_000_000;
-        let system_counters = allocate_system_counters(
-            &aeron,
-            archive_id,
-            &threading_mode,
-            conductor_threshold_ns,
-        );
+        let system_counters =
+            allocate_system_counters(&aeron, archive_id, &threading_mode, conductor_threshold_ns);
 
         // rusteron's `Aeron` handle wraps a refcounted C struct that's
         // safe to share across threads; the Rust binding doesn't tag it
@@ -799,7 +795,11 @@ impl ArchiveServer {
                     .unwrap_or(0))
                     ^ (std::process::id() as i64).wrapping_shl(32);
                 // xorshift64 hates zero state.
-                if seed == 0 { 0x_dead_beef_cafe_babe_u64 as i64 } else { seed }
+                if seed == 0 {
+                    0x_dead_beef_cafe_babe_u64 as i64
+                } else {
+                    seed
+                }
             }),
             next_subscription_id: AtomicI64::new(1),
             next_replay_session_id: AtomicI64::new(1),
@@ -1094,11 +1094,9 @@ impl ArchiveServer {
             );
         }
         if let Some(local) = self.local_control_sub.as_ref() {
-            crate::client::transport::FragmentSource::poll_with_image_id(
-                local,
-                32,
-                |f, img_id| frames.push((f.to_vec(), img_id)),
-            );
+            crate::client::transport::FragmentSource::poll_with_image_id(local, 32, |f, img_id| {
+                frames.push((f.to_vec(), img_id))
+            });
         }
         for (frame, img_id) in frames {
             let req = crate::server::control_session_adapter::decode_request(&frame);
@@ -1174,12 +1172,7 @@ impl ArchiveServer {
                     &c.response_channel,
                     source_image_correlation_id,
                 );
-                self.handle_connect(
-                    c.correlation_id,
-                    c.response_stream_id,
-                    &rewritten,
-                    &[],
-                )?
+                self.handle_connect(c.correlation_id, c.response_stream_id, &rewritten, &[])?
             }
             AuthConnect(c) => {
                 let rewritten = rewrite_response_correlation_id(
@@ -1316,10 +1309,8 @@ impl ArchiveServer {
                         return Ok(());
                     }
                 };
-                let ch = rewrite_response_correlation_id(
-                    &r.replay_channel,
-                    source_image_correlation_id,
-                );
+                let ch =
+                    rewrite_response_correlation_id(&r.replay_channel, source_image_correlation_id);
                 self.handle_start_replay(
                     cs_id,
                     r.correlation_id,
@@ -1343,10 +1334,8 @@ impl ArchiveServer {
                         return Ok(());
                     }
                 };
-                let ch = rewrite_response_correlation_id(
-                    &r.replay_channel,
-                    source_image_correlation_id,
-                );
+                let ch =
+                    rewrite_response_correlation_id(&r.replay_channel, source_image_correlation_id);
                 self.handle_start_replay(
                     cs_id,
                     r.correlation_id,
@@ -1366,12 +1355,9 @@ impl ArchiveServer {
             ReplayToken(r) => {
                 let token = self.allocate_replay_token(r.recording_id, r.control_session_id);
                 self.with_session_mut(r.control_session_id, |s| {
-                    let _ = s.response_proxy.send_ok(
-                        r.control_session_id,
-                        r.correlation_id,
-                        token,
-                        0,
-                    );
+                    let _ =
+                        s.response_proxy
+                            .send_ok(r.control_session_id, r.correlation_id, token, 0);
                 });
             }
             // ---- Queries ----
@@ -1524,9 +1510,11 @@ impl ArchiveServer {
         // The matching `on_connected_session` decision is taken later in
         // `finish_connect`, once the publication is ready — same ordering
         // relative to the publication as the old synchronous path.
-        self.authenticator
-            .read()
-            .on_connect_request(control_session_id, encoded_credentials, now_ms);
+        self.authenticator.read().on_connect_request(
+            control_session_id,
+            encoded_credentials,
+            now_ms,
+        );
         let deadline_ms = now_ms + self.conductor.context.connect_timeout_ms.max(2_000);
         self.pending_connects.lock().push(PendingConnect {
             poller: pub_poller,
@@ -1632,8 +1620,7 @@ impl ArchiveServer {
         // before send_*. If we're on that path, stash the reply for
         // the conductor instead of sending immediately.
         let defer_reply = pc.is_response_mode && !entry.response_proxy.publication().is_connected();
-        let pending_deadline_ms =
-            now_ms + self.conductor.context.connect_timeout_ms.max(2_000);
+        let pending_deadline_ms = now_ms + self.conductor.context.connect_timeout_ms.max(2_000);
         match decision {
             AuthDecision::Authenticate { principal } => {
                 entry.authenticated = true;
@@ -1680,7 +1667,9 @@ impl ArchiveServer {
                 );
                 // Don't keep the rejected session; release any
                 // authenticator per-session state.
-                self.authenticator.read().on_session_closed(control_session_id);
+                self.authenticator
+                    .read()
+                    .on_session_closed(control_session_id);
                 log::info!(
                     "ArchiveServer: connect rejected session_id={} reason={}",
                     control_session_id,
@@ -1956,16 +1945,13 @@ impl ArchiveServer {
             });
             return;
         }
-        let resume_position = catalog
-            .recording_summary(recording_id)
-            .ok()
-            .and_then(|s| {
-                if s.stop_position == crate::error::NULL_VALUE {
-                    None
-                } else {
-                    Some(s.stop_position)
-                }
-            });
+        let resume_position = catalog.recording_summary(recording_id).ok().and_then(|s| {
+            if s.stop_position == crate::error::NULL_VALUE {
+                None
+            } else {
+                Some(s.stop_position)
+            }
+        });
         if let Err(e) = catalog.extend_recording(recording_id, cs_id, cor_id, 0) {
             drop(catalog);
             self.send_error(cs_id, cor_id, &format!("extend_recording: {}", e));
@@ -2827,7 +2813,9 @@ impl ArchiveServer {
             if r.state != prev_state {
                 log::debug!(
                     "replication[{}]: {:?} -> {:?}",
-                    r.replication_id, prev_state, r.state
+                    r.replication_id,
+                    prev_state,
+                    r.state
                 );
             }
         };
@@ -2859,7 +2847,8 @@ impl ArchiveServer {
                         r.src_control_session_id = resp.relevant_id;
                         log::info!(
                             "replication[{}]: connected to src, cs_id={}",
-                            r.replication_id, r.src_control_session_id
+                            r.replication_id,
+                            r.src_control_session_id
                         );
                         r.state = ReplicationFsmState::QuerySrcDescriptor;
                     } else {
@@ -2879,7 +2868,9 @@ impl ArchiveServer {
                 if send_to_source(&r.src_pub, &m).is_ok() {
                     log::info!(
                         "replication[{}]: sent ListRecordingRequest cor={} rec={}",
-                        r.replication_id, cor, r.src_recording_id
+                        r.replication_id,
+                        cor,
+                        r.src_recording_id
                     );
                     r.active_correlation_id = cor;
                     r.state = ReplicationFsmState::AwaitSrcDescriptor;
@@ -2895,7 +2886,8 @@ impl ArchiveServer {
                         if !matches!(resp.code, ControlResponseCode::Ok) {
                             log::warn!(
                                 "replication[{}]: AwaitSrcDescriptor error from src: {}",
-                                r.replication_id, resp.error_message
+                                r.replication_id,
+                                resp.error_message
                             );
                             r.state = ReplicationFsmState::Failed;
                             self.fail_replication(r, &resp.error_message);
@@ -3107,8 +3099,7 @@ impl ArchiveServer {
                     .map(|rec| {
                         (
                             rec.bytes_recorded,
-                            rec.first_recording_id()
-                                .unwrap_or(crate::error::NULL_VALUE),
+                            rec.first_recording_id().unwrap_or(crate::error::NULL_VALUE),
                         )
                     })
                     .unwrap_or((r.bytes_replicated, crate::error::NULL_VALUE));
@@ -3201,9 +3192,7 @@ impl ArchiveServer {
         // Throttle source-position queries to once every ~500 ms;
         // and only one in flight at a time.
         let now = now_ms();
-        if r.active_correlation_id == crate::error::NULL_VALUE
-            || r.active_correlation_id == -1
-        {
+        if r.active_correlation_id == crate::error::NULL_VALUE || r.active_correlation_id == -1 {
             if now >= r.next_position_query_at {
                 let cor = {
                     r.next_correlation_id += 1;
@@ -3219,9 +3208,7 @@ impl ArchiveServer {
                     r.next_position_query_at = now + 500;
                 }
             }
-        } else if let Some(resp) =
-            drain_for_response(&r.src_response, r.active_correlation_id)
-        {
+        } else if let Some(resp) = drain_for_response(&r.src_response, r.active_correlation_id) {
             r.active_correlation_id = -1;
             if !matches!(resp.code, ControlResponseCode::Ok) {
                 r.state = ReplicationFsmState::Failed;
@@ -3234,10 +3221,7 @@ impl ArchiveServer {
                 // merge. Surface as failure (Java raises
                 // ArchiveException at this exact spot).
                 r.state = ReplicationFsmState::Failed;
-                self.fail_replication(
-                    r,
-                    "cannot live merge: source recording is no longer active",
-                );
+                self.fail_replication(r, "cannot live merge: source recording is no longer active");
                 return;
             }
         }
@@ -3302,7 +3286,9 @@ impl ArchiveServer {
             if r.replay_destination_handle.take().is_some() {
                 log::info!(
                     "replication[{}]: removeDestination(replay) uri={} pos={}",
-                    r.replication_id, r.replay_destination, local_pos
+                    r.replication_id,
+                    r.replay_destination,
+                    local_pos
                 );
             }
             self.with_session_mut(r.requesting_cs_id, |s| {
@@ -3532,9 +3518,7 @@ impl ArchiveServer {
         // implementation would do this off-band, but tokens are rare
         // and the table never grows large.
         let now = now_ms();
-        self.replay_tokens
-            .lock()
-            .retain(|_, e| e.deadline_ms > now);
+        self.replay_tokens.lock().retain(|_, e| e.deadline_ms > now);
         token
     }
 
@@ -3740,8 +3724,7 @@ impl ArchiveServer {
             .as_ref()
             .and_then(|u| u.get("session-id").and_then(|v| v.parse::<i32>().ok()))
             .unwrap_or(counter as i32);
-        let replay_session_id =
-            (counter << 32) | (publication_session_id as u32 as i64);
+        let replay_session_id = (counter << 32) | (publication_session_id as u32 as i64);
         // For BOTH response-mode and the force-offer test path, do
         // NOT pin term-id / term-offset / session-id on the URI —
         // the publication picks its own and `offer()` advances them.
@@ -4031,8 +4014,7 @@ impl ArchiveServer {
                 let now = std::time::Instant::now();
                 let mut last = r.last_window_block_log;
                 if last.is_none()
-                    || now.duration_since(last.unwrap_or(now))
-                        >= std::time::Duration::from_secs(5)
+                    || now.duration_since(last.unwrap_or(now)) >= std::time::Duration::from_secs(5)
                 {
                     let pub_connected = r
                         .publication
@@ -4083,8 +4065,10 @@ impl ArchiveServer {
             // CnC counters 108/109/110: replayer read timing + throughput
             // (ns / bytes), matching Java's replayer trackers.
             let read_ns = read_start.elapsed().as_nanos() as i64;
-            self.replayer_max_read_ns.fetch_max(read_ns, Ordering::Relaxed);
-            self.replayer_total_read_ns.fetch_add(read_ns, Ordering::Relaxed);
+            self.replayer_max_read_ns
+                .fetch_max(read_ns, Ordering::Relaxed);
+            self.replayer_total_read_ns
+                .fetch_add(read_ns, Ordering::Relaxed);
             self.replayer_total_read_bytes
                 .fetch_add(bytes_read as i64, Ordering::Relaxed);
 
@@ -4130,8 +4114,7 @@ impl ArchiveServer {
                         continue;
                     }
                     let payload_start = batch_offset + FRAME_HEADER_LENGTH;
-                    let payload_end =
-                        batch_offset + (frame_len as usize).max(FRAME_HEADER_LENGTH);
+                    let payload_end = batch_offset + (frame_len as usize).max(FRAME_HEADER_LENGTH);
                     let publication = r.publication.as_ref().unwrap();
                     let result = publication.offer(
                         &r.scratch[payload_start..payload_end],
@@ -4791,8 +4774,7 @@ fn bind_image_to_recording(
     // the replayed/extended stream can't be appended coherently, so
     // reject with the typed code instead of silently corrupting the
     // segment files. Only checked on the first image of an extend bind.
-    let is_extend_bind =
-        rec.images.is_empty() && rec.extending_recording_id == Some(recording_id);
+    let is_extend_bind = rec.images.is_empty() && rec.extending_recording_id == Some(recording_id);
     if is_extend_bind {
         let mismatch = if initial_term_id != summary.initial_term_id {
             Some(format!(
@@ -4823,7 +4805,10 @@ fn bind_image_to_recording(
                     &msg,
                 );
             });
-            return Err(ArchiveError::coded(msg, crate::error::ErrorCode::InvalidExtension));
+            return Err(ArchiveError::coded(
+                msg,
+                crate::error::ErrorCode::InvalidExtension,
+            ));
         }
     }
 
@@ -4933,14 +4918,17 @@ fn allocate_system_counters(
         aeron
             .add_counter(type_id, &key, &label, Duration::from_secs(2))
             .map_err(|e| {
-                log::warn!("failed to allocate archive counter type_id={}: {:?}", type_id, e);
+                log::warn!(
+                    "failed to allocate archive counter type_id={}: {:?}",
+                    type_id,
+                    e
+                );
                 e
             })
             .ok()
     };
     // Count/identity counters use the `"<name> - archiveId=<id>"` label.
-    let mk_named =
-        |type_id: i32, name: &str| mk(type_id, ac::counter_label(name, archive_id));
+    let mk_named = |type_id: i32, name: &str| mk(type_id, ac::counter_label(name, archive_id));
     SystemCounters {
         errors: mk_named(ac::ARCHIVE_ERROR_COUNT_TYPE_ID, ac::ARCHIVE_ERRORS_NAME),
         control_sessions: mk_named(
@@ -4949,7 +4937,10 @@ fn allocate_system_counters(
         ),
         max_cycle_time: mk(
             ac::ARCHIVE_MAX_CYCLE_TIME_TYPE_ID,
-            ac::counter_label(&ac::conductor_max_cycle_time_name(threading_mode), archive_id),
+            ac::counter_label(
+                &ac::conductor_max_cycle_time_name(threading_mode),
+                archive_id,
+            ),
         ),
         cycle_threshold_exceeded: mk(
             ac::ARCHIVE_CYCLE_TIME_THRESHOLD_EXCEEDED_TYPE_ID,
@@ -5364,7 +5355,10 @@ mod offset_arithmetic_tests {
         let term = 64 * 1024;
         let init = i32::MAX - 1; // 2147483646
                                  // +1 term → i32::MAX
-        assert_eq!(compute_term_id_from_position(term as i64, term, init), i32::MAX);
+        assert_eq!(
+            compute_term_id_from_position(term as i64, term, init),
+            i32::MAX
+        );
         // +2 terms → wraps to i32::MIN.
         assert_eq!(
             compute_term_id_from_position(2 * term as i64, term, init),

@@ -287,8 +287,14 @@ fn rust_dst_live_merges_replication_into_live_publisher() {
 
     let control_a = format!("aeron:udp?endpoint=localhost:{}", port_a_control);
     let control_b = format!("aeron:udp?endpoint=localhost:{}", port_b_control);
-    let repl_a = format!("aeron:udp?endpoint=localhost:{}|term-length=1m", port_a_repl);
-    let repl_b = format!("aeron:udp?endpoint=localhost:{}|term-length=1m", port_b_repl);
+    let repl_a = format!(
+        "aeron:udp?endpoint=localhost:{}|term-length=1m",
+        port_a_repl
+    );
+    let repl_b = format!(
+        "aeron:udp?endpoint=localhost:{}|term-length=1m",
+        port_b_repl
+    );
 
     // Driver.
     let md_bin = env!("CARGO_BIN_EXE_aeron-md-runner");
@@ -378,7 +384,9 @@ fn rust_dst_live_merges_replication_into_live_publisher() {
     {
         let uri_c = std::ffi::CString::new(endpoint_a.clone()).unwrap();
         let _handle = AeronAsyncDestination::aeron_publication_async_add_destination(
-            &aeron, &data_pub, uri_c.as_c_str(),
+            &aeron,
+            &data_pub,
+            uri_c.as_c_str(),
         )
         .expect("add A destination");
         std::mem::forget(_handle);
@@ -388,7 +396,9 @@ fn rust_dst_live_merges_replication_into_live_publisher() {
     {
         let uri_c = std::ffi::CString::new(live_destination.clone()).unwrap();
         let _handle = AeronAsyncDestination::aeron_publication_async_add_destination(
-            &aeron, &data_pub, uri_c.as_c_str(),
+            &aeron,
+            &data_pub,
+            uri_c.as_c_str(),
         )
         .expect("add B live destination");
         std::mem::forget(_handle);
@@ -403,7 +413,10 @@ fn rust_dst_live_merges_replication_into_live_publisher() {
             correlation_id: cor,
             stream_id: data_stream,
             source_location: SourceLocation::Remote,
-            channel: format!("aeron:udp?endpoint=localhost:{}|term-length=1m", port_a_data),
+            channel: format!(
+                "aeron:udp?endpoint=localhost:{}|term-length=1m",
+                port_a_data
+            ),
         },
         "A: start_recording",
     );
@@ -650,8 +663,14 @@ fn rust_dst_completes_tagged_mds_replication() {
 
     let control_a = format!("aeron:udp?endpoint=localhost:{}", port_a_control);
     let control_b = format!("aeron:udp?endpoint=localhost:{}", port_b_control);
-    let repl_a = format!("aeron:udp?endpoint=localhost:{}|term-length=1m", port_a_repl);
-    let repl_b = format!("aeron:udp?endpoint=localhost:{}|term-length=1m", port_b_repl);
+    let repl_a = format!(
+        "aeron:udp?endpoint=localhost:{}|term-length=1m",
+        port_a_repl
+    );
+    let repl_b = format!(
+        "aeron:udp?endpoint=localhost:{}|term-length=1m",
+        port_b_repl
+    );
 
     let md_bin = env!("CARGO_BIN_EXE_aeron-md-runner");
     let mut driver = Command::new(md_bin)
@@ -713,7 +732,10 @@ fn rust_dst_completes_tagged_mds_replication() {
 
     // Plain UDP unicast publication; A records it.
     let data_stream: i32 = 3000;
-    let endpoint_a = format!("aeron:udp?endpoint=localhost:{}|term-length=1m", port_a_data);
+    let endpoint_a = format!(
+        "aeron:udp?endpoint=localhost:{}|term-length=1m",
+        port_a_data
+    );
     let dp = aeron
         .async_add_publication(&endpoint_a.clone().into_c_string(), data_stream)
         .unwrap();
@@ -825,7 +847,11 @@ fn rust_dst_completes_tagged_mds_replication() {
         cor,
         Duration::from_secs(15),
     );
-    assert_eq!(code, ControlResponseCode::Ok, "B rejected tagged Replicate2");
+    assert_eq!(
+        code,
+        ControlResponseCode::Ok,
+        "B rejected tagged Replicate2"
+    );
 
     // Wait for B to catch up to `bound`. RecordingPosition returns -1
     // once bounded replication closes the recording; fall back to
@@ -882,10 +908,7 @@ fn rust_dst_completes_tagged_mds_replication() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    println!(
-        "tagged: B reached {} bytes (bound {})",
-        b_pos, bound
-    );
+    println!("tagged: B reached {} bytes (bound {})", b_pos, bound);
 
     drop(client_a);
     drop(client_b);

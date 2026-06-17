@@ -171,7 +171,9 @@ fn replay_via_offer_path_delivers_byte_for_byte() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(std::fs::metadata(&mark).map(|m| m.len() >= MARK_HEADER_LEN).unwrap_or(false));
+    assert!(std::fs::metadata(&mark)
+        .map(|m| m.len() >= MARK_HEADER_LEN)
+        .unwrap_or(false));
 
     let actx = AeronContext::new().unwrap();
     actx.set_dir(&aeron_dir.clone().into_c_string()).unwrap();
@@ -393,7 +395,11 @@ fn replay_via_offer_path_delivers_byte_for_byte() {
         received_payloads.len(),
         N
     );
-    for (i, (sent, recv)) in sent_payloads.iter().zip(received_payloads.iter()).enumerate() {
+    for (i, (sent, recv)) in sent_payloads
+        .iter()
+        .zip(received_payloads.iter())
+        .enumerate()
+    {
         assert_eq!(
             sent.len(),
             recv.len(),

@@ -85,10 +85,9 @@ mod tests {
 
     #[test]
     fn sample_supplier_resolves_to_sample_authenticator() {
-        let auth = instantiate_authenticator(
-            "io.aeron.samples.archive.SampleAuthenticatorSupplier",
-        )
-        .expect("sample registered");
+        let auth =
+            instantiate_authenticator("io.aeron.samples.archive.SampleAuthenticatorSupplier")
+                .expect("sample registered");
         // SampleAuthenticator rejects empty creds.
         auth.on_connect_request(2, b"", 0);
         let decision = auth.on_connected_session(2, 0);
@@ -117,9 +116,11 @@ mod tests {
                 }
             }
         }
-        register_authenticator("com.example.AlwaysAcceptSupplier", || Box::new(AlwaysAccept));
-        let auth = instantiate_authenticator("com.example.AlwaysAcceptSupplier")
-            .expect("registered");
+        register_authenticator("com.example.AlwaysAcceptSupplier", || {
+            Box::new(AlwaysAccept)
+        });
+        let auth =
+            instantiate_authenticator("com.example.AlwaysAcceptSupplier").expect("registered");
         let decision = auth.on_connected_session(7, 0);
         match decision {
             AuthDecision::Authenticate { principal } => assert_eq!(principal, b"custom"),

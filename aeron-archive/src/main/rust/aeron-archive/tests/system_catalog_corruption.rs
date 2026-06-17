@@ -45,14 +45,7 @@ const CATALOG_FILE_NAME: &str = "archive.catalog";
 const DEFAULT_CAPACITY: i64 = 1024 * 1024;
 
 fn open_catalog(dir: &Path) -> Catalog {
-    Catalog::open(
-        dir,
-        DEFAULT_CAPACITY,
-        Box::new(SystemEpochClock),
-        None,
-        0,
-    )
-    .expect("open catalog")
+    Catalog::open(dir, DEFAULT_CAPACITY, Box::new(SystemEpochClock), None, 0).expect("open catalog")
 }
 
 fn populate(dir: &Path, count: usize) {
@@ -119,11 +112,7 @@ fn open_with_wrong_major_version_returns_error() {
     // archive's current major is 3 (catalog SemanticVersion). Stamp
     // a future major like 99 to simulate downgrading a binary onto
     // a catalog written by a newer one.
-    poke(
-        &catalog_path(dir.path()),
-        0,
-        &i32::to_le_bytes(99 << 16),
-    );
+    poke(&catalog_path(dir.path()), 0, &i32::to_le_bytes(99 << 16));
 
     let result = Catalog::open(
         dir.path(),
@@ -286,10 +275,12 @@ fn invalid_state_descriptor_is_skipped_but_scan_continues() {
 
 /// Half-zeroed final descriptor body: length field intact, body
 /// zeroed past the header. We accept either of two safe outcomes:
+///
 ///   - the body decodes as junk but `Catalog::open` succeeds AND
 ///     entry_count == original (the descriptor is still indexed,
 ///     reads may surface garbage), or
 ///   - build_index drops the half-written entry as suspicious.
+///
 /// We just need no panic.
 #[test]
 fn half_zeroed_final_descriptor_body_does_not_panic() {

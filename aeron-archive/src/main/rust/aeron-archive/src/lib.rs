@@ -1,25 +1,40 @@
-//! Rust port of the Aeron archive — work in progress.
+//! Rust port of the Aeron archive.
 //!
-//! See `AERON_ARCHIVE_RUST_PORT_PLAN.md` at the repository root for the full
-//! plan, phasing, and test parity matrix.
+//! Feature-complete against the audited P0/P1/P2 issue list (see
+//! `aeron-open-issues.md`): wire/disk formats are byte-for-byte
+//! compatible with the Java archive, and the server has been driven
+//! end-to-end by the canonical Java `ArchiveTool`, a Java
+//! `AeronArchive` client, and a real Java cluster
+//! (`ConsensusModule` + `ClusteredServiceContainer`). Hardening work
+//! that remains before a true production sign-off (at-scale soak,
+//! wire-decoder fuzzing, wiring the C/C++ gtest suites, re-enabling CI)
+//! is tracked in `STATUS.md`. See `AERON_ARCHIVE_RUST_PORT_PLAN.md` for
+//! the full plan and test-parity matrix.
 //!
-//! Currently implemented:
-//! - **P0**: SBE codec scaffolding via the `aeron-archive-codecs` crate
-//!   (50 control-protocol messages + mark-file header).
-//! - **P1**: catalog + checksum + recording summary
-//!   - `version` — `SemanticVersion` packing (matches `org.agrona.SemanticVersion`).
-//!   - `error` — `ArchiveError` / `ErrorCode` (matches Java's `ArchiveException`).
-//!   - `checksum` — CRC-32 IEEE and CRC-32C Castagnoli.
-//!   - `recording_summary` — `RecordingSummary` POD.
-//!   - `catalog::index` — `CatalogIndex`.
-//!   - `catalog` — `Catalog` (mmap-backed), wire/disk format compatible with Java.
-//!
-//! Not yet implemented (tracked in the plan):
-//! - mark file (`ArchiveMarkFile`)
-//! - migrations
-//! - client/* (P3)
-//! - server/* (P5–P7)
-//! - C ABI shim (P8)
+//! Subsystems:
+//! - `codecs` (re-export of `aeron-archive-codecs`) — SBE control
+//!   protocol + mark-file header.
+//! - `version` / `error` — `SemanticVersion`, `ArchiveError` /
+//!   `ErrorCode` (matches Java's `ArchiveException` codes 0–16).
+//! - `checksum` — CRC-32 IEEE and CRC-32C Castagnoli.
+//! - `catalog` / `recording_summary` — mmap-backed catalog,
+//!   wire/disk-format compatible with Java.
+//! - `mark_file` — `ArchiveMarkFile` (read by the Java mark-file reader
+//!   and `aeron-archive-tool`).
+//! - `recording_writer` / `recording_reader` / `segment` — the
+//!   record/replay data plane.
+//! - `uri` — `ChannelUri` parser (parity with `io.aeron.ChannelUri`).
+//! - `status` — CnC status counters (`RecordingPos` + the archive
+//!   system/timing counters `aeron-stat` reads).
+//! - `client` — `AeronArchive` facade, `ArchiveProxy`, pollers,
+//!   `CredentialsSupplier`.
+//! - `server` — the archive runtime: conductor, recorder, replayer,
+//!   replication FSM, authenticator/authorisation, control-session
+//!   adapter.
+//! - `transport` — `rusteron-client`-backed publication/subscription
+//!   adapters (feature `rusteron-transport`).
+//! - `ffi` — C ABI shim.
+//! - `migration` — catalog version migrations.
 
 #![deny(rust_2018_idioms)]
 // Several modules wrap many-field SBE messages and FFI functions where

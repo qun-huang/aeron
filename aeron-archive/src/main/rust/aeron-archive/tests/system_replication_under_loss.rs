@@ -377,7 +377,7 @@ fn replication_catches_up_under_udp_loss_and_jitter() {
     let jitter_ms = env_u32("AERON_REPL_LOSS_JITTER_MS", 2);
     let delay_ms = env_u32("AERON_REPL_LOSS_DELAY_MS", 10);
     let payload_bytes = env_u64("AERON_REPL_LOSS_PAYLOAD_BYTES", 5 * 1024 * 1024) as usize;
-    let catchup_timeout = Duration::from_secs(env_u64("AERON_REPL_LOSS_CATCHUP_SECS", 120) as u64);
+    let catchup_timeout = Duration::from_secs(env_u64("AERON_REPL_LOSS_CATCHUP_SECS", 120));
 
     let now = Aeron::epoch_clock();
     let aeron_dir = format!("/tmp/aeron-repl-loss-{}", now);
@@ -399,8 +399,14 @@ fn replication_catches_up_under_udp_loss_and_jitter() {
     let repl_b_port = pick_port();
     let control_a = format!("aeron:udp?endpoint=localhost:{}", control_a_port);
     let control_b = format!("aeron:udp?endpoint=localhost:{}", control_b_port);
-    let repl_a_channel = format!("aeron:udp?endpoint=localhost:{}|term-length=1m", repl_a_port);
-    let repl_b_channel = format!("aeron:udp?endpoint=localhost:{}|term-length=1m", repl_b_port);
+    let repl_a_channel = format!(
+        "aeron:udp?endpoint=localhost:{}|term-length=1m",
+        repl_a_port
+    );
+    let repl_b_channel = format!(
+        "aeron:udp?endpoint=localhost:{}|term-length=1m",
+        repl_b_port
+    );
 
     let md_bin = env!("CARGO_BIN_EXE_aeron-md-runner");
     let mut driver = Command::new(md_bin)
@@ -594,8 +600,15 @@ fn replication_catches_up_under_udp_loss_and_jitter() {
         Duration::from_secs(15),
         "Replicate2 on B",
     );
-    assert_eq!(code, ControlResponseCode::Ok, "Replicate2 not accepted under loss");
-    println!("repl-loss: Replicate2 accepted replication_id={}", replication_id);
+    assert_eq!(
+        code,
+        ControlResponseCode::Ok,
+        "Replicate2 not accepted under loss"
+    );
+    println!(
+        "repl-loss: Replicate2 accepted replication_id={}",
+        replication_id
+    );
 
     // Wait for B to catch up. RecordingPosition is fine until the
     // recording closes (when SRC's replay ends); after that we

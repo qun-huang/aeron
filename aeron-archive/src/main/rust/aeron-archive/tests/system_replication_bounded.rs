@@ -406,7 +406,12 @@ fn run_replication(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(a_pos >= pub_pos, "A didn't catch up: a={} pub={}", a_pos, pub_pos);
+    assert!(
+        a_pos >= pub_pos,
+        "A didn't catch up: a={} pub={}",
+        a_pos,
+        pub_pos
+    );
 
     // Stop A's recording so the SBE descriptor reports a real
     // stop_position to the DST during replication.
@@ -448,7 +453,10 @@ fn run_replication(
         "Replicate2 on B",
     );
     assert_eq!(code, ControlResponseCode::Ok, "Replicate2 not accepted");
-    println!("{}: Replicate2 accepted replication_id={}", name, replication_id);
+    println!(
+        "{}: Replicate2 accepted replication_id={}",
+        name, replication_id
+    );
 
     // Wait for B's recording position to reach catchup_target.
     let catchup = Instant::now();
@@ -522,7 +530,10 @@ fn run_replication(
     let _ = std::fs::remove_dir_all(&aeron_dir);
 
     let _ = a_pos;
-    ReplicationResult { pub_pos, b_stop_pos }
+    ReplicationResult {
+        pub_pos,
+        b_stop_pos,
+    }
 }
 
 /// Bounded replication with `stop_position` partway through the source.

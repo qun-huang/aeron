@@ -153,7 +153,9 @@ fn with_archive<F: FnOnce(&Aeron, &str)>(body: F) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(std::fs::metadata(&mark).map(|m| m.len() >= MARK_HEADER_LEN).unwrap_or(false));
+    assert!(std::fs::metadata(&mark)
+        .map(|m| m.len() >= MARK_HEADER_LEN)
+        .unwrap_or(false));
 
     let actx = AeronContext::new().unwrap();
     actx.set_dir(&aeron_dir.clone().into_c_string()).unwrap();
@@ -242,10 +244,7 @@ fn control_channel_response_mode_round_trip() {
             .get_constants()
             .expect("response-mode subscription constants");
         let reg_id = constants.registration_id();
-        println!(
-            "response-mode sub registered, registration_id={}",
-            reg_id
-        );
+        println!("response-mode sub registered, registration_id={}", reg_id);
 
         // 2. Open the request publication on the archive's control
         //    channel — but with `response-correlation-id=<sub_id>`
@@ -328,10 +327,7 @@ fn control_channel_response_mode_round_trip() {
                     r.error_message
                 );
                 assert!(r.relevant_id > 0);
-                println!(
-                    "control-mode=response connect → OK cs_id={}",
-                    r.relevant_id
-                );
+                println!("control-mode=response connect → OK cs_id={}", r.relevant_id);
             }
             None => {
                 // Aeron's response-mode pairing requires both
@@ -625,9 +621,7 @@ fn replay_with_response_mode_is_accepted_and_drives_per_fragment_offer() {
                 return;
             }
         };
-        let rsp_constants = replay_sub
-            .get_constants()
-            .expect("replay sub constants");
+        let rsp_constants = replay_sub.get_constants().expect("replay sub constants");
         let rsp_reg_id = rsp_constants.registration_id();
 
         // Step 1: request a replay token. Java's
@@ -675,10 +669,8 @@ fn replay_with_response_mode_is_accepted_and_drives_per_fragment_offer() {
         // `has_send_response_setup=true`. This is the image whose
         // local correlation_id the archive will use when rewriting
         // the replay channel's response-correlation-id.
-        let response_request_channel = format!(
-            "{}|response-correlation-id={}",
-            control_channel, rsp_reg_id
-        );
+        let response_request_channel =
+            format!("{}|response-correlation-id={}", control_channel, rsp_reg_id);
         let resp_req_pub_poll = aeron
             .async_add_exclusive_publication(&response_request_channel.clone().into_c_string(), 10)
             .expect("response-mode request pub poll");
@@ -718,10 +710,9 @@ fn replay_with_response_mode_is_accepted_and_drives_per_fragment_offer() {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let resp_request_cp =
-            aeron_archive::transport::RusteronControlPublication::new_exclusive(
-                response_request_pub,
-            );
+        let resp_request_cp = aeron_archive::transport::RusteronControlPublication::new_exclusive(
+            response_request_pub,
+        );
 
         // Step 3: send the Replay over the response-mode-flagged
         // publication. The replay channel uses the client's sub
@@ -818,13 +809,9 @@ fn replay_with_response_mode_is_accepted_and_drives_per_fragment_offer() {
         let s = Instant::now();
         while s.elapsed() < Duration::from_secs(30) {
             let bytes_ref = &mut bytes_received;
-            let n = aeron_archive::client::transport::FragmentSource::poll(
-                &replay_fs,
-                16,
-                |buf| {
-                    *bytes_ref += buf.len() as i64;
-                },
-            );
+            let n = aeron_archive::client::transport::FragmentSource::poll(&replay_fs, 16, |buf| {
+                *bytes_ref += buf.len() as i64;
+            });
             if bytes_received > 0 {
                 break;
             }

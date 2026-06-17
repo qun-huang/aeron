@@ -264,13 +264,16 @@ impl ChannelUri {
     /// existing endpoint at all). Errors mirror Java's
     /// `IllegalArgumentException`: the resolved endpoint must contain a
     /// `:` and must NOT itself end in `:0`.
-    pub fn replace_endpoint_wildcard_port(&mut self, resolved_endpoint: &str) -> Result<(), ParseError> {
-        let port_sep = resolved_endpoint
-            .rfind(':')
-            .ok_or_else(|| ParseError::UnexpectedParam(format!(
+    pub fn replace_endpoint_wildcard_port(
+        &mut self,
+        resolved_endpoint: &str,
+    ) -> Result<(), ParseError> {
+        let port_sep = resolved_endpoint.rfind(':').ok_or_else(|| {
+            ParseError::UnexpectedParam(format!(
                 "no port on resolved endpoint {:?}",
                 resolved_endpoint
-            )))?;
+            ))
+        })?;
         if resolved_endpoint.ends_with(":0") {
             return Err(ParseError::UnexpectedParam(format!(
                 "wildcard port on resolved endpoint {:?}",
@@ -334,10 +337,8 @@ mod tests {
 
     #[test]
     fn parse_udp_with_params_preserves_order() {
-        let u = ChannelUri::parse(
-            "aeron:udp?endpoint=localhost:12345|term-length=1m|alias=foo",
-        )
-        .unwrap();
+        let u = ChannelUri::parse("aeron:udp?endpoint=localhost:12345|term-length=1m|alias=foo")
+            .unwrap();
         assert_eq!(u.media(), "udp");
         assert_eq!(u.get("endpoint"), Some("localhost:12345"));
         assert_eq!(u.get("term-length"), Some("1m"));
@@ -461,10 +462,7 @@ mod tests {
     fn append_session_id_to_existing_param_set() {
         // Used by the bounded-replication path: append session-id
         // without disturbing the rest of the URI.
-        let mut u = ChannelUri::parse(
-            "aeron:ipc?term-length=64k|alias=archive-replay",
-        )
-        .unwrap();
+        let mut u = ChannelUri::parse("aeron:ipc?term-length=64k|alias=archive-replay").unwrap();
         u.put("session-id", "12345");
         assert_eq!(u.get("session-id"), Some("12345"));
         assert!(u.to_string().ends_with("|session-id=12345"));
@@ -517,8 +515,7 @@ mod tests {
 
     #[test]
     fn control_mode_detection() {
-        let resp =
-            ChannelUri::parse("aeron:udp?endpoint=h:1|control-mode=response").unwrap();
+        let resp = ChannelUri::parse("aeron:udp?endpoint=h:1|control-mode=response").unwrap();
         assert!(resp.has_control_mode_response());
         assert!(resp.is_control_mode("response"));
         assert!(!resp.is_control_mode("manual"));
@@ -534,8 +531,7 @@ mod tests {
 
     #[test]
     fn replace_wildcard_port_rewrites_zero_port() {
-        let mut u =
-            ChannelUri::parse("aeron:udp?endpoint=localhost:0|alias=x").unwrap();
+        let mut u = ChannelUri::parse("aeron:udp?endpoint=localhost:0|alias=x").unwrap();
         u.replace_endpoint_wildcard_port("127.0.0.1:9876").unwrap();
         assert_eq!(u.get("endpoint"), Some("localhost:9876"));
         // Alias still in place, in its original slot.
@@ -553,8 +549,7 @@ mod tests {
 
     #[test]
     fn replace_wildcard_port_keeps_concrete_port() {
-        let mut u =
-            ChannelUri::parse("aeron:udp?endpoint=localhost:1234").unwrap();
+        let mut u = ChannelUri::parse("aeron:udp?endpoint=localhost:1234").unwrap();
         u.replace_endpoint_wildcard_port("127.0.0.1:9876").unwrap();
         assert_eq!(
             u.get("endpoint"),

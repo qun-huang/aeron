@@ -79,7 +79,8 @@ mod tests {
 
     #[test]
     fn static_returns_configured_payloads() {
-        let mut s = StaticCredentialsSupplier::new(b"admin:adminC".to_vec(), b"admin:CSadmin".to_vec());
+        let mut s =
+            StaticCredentialsSupplier::new(b"admin:adminC".to_vec(), b"admin:CSadmin".to_vec());
         assert_eq!(s.encoded_credentials(), b"admin:adminC");
         assert_eq!(s.on_challenge(b"challenge!"), b"admin:CSadmin");
     }

@@ -364,10 +364,9 @@ fn java_archive_tool_reads_rust_dir() {
         stdout, stderr
     );
     let pid_line = stdout.trim();
-    let pid: i64 = pid_line.parse().expect(&format!(
-        "ArchiveTool pid did not print a number: {:?}",
-        pid_line
-    ));
+    let pid: i64 = pid_line
+        .parse()
+        .unwrap_or_else(|_| panic!("ArchiveTool pid did not print a number: {:?}", pid_line));
     assert!(pid >= 0, "negative pid printed: {}", pid);
     println!("archive-tool pid → {}", pid);
 
@@ -445,7 +444,11 @@ fn java_archive_tool_reads_rust_dir() {
     );
     // Success vs. controlled failure (returncode -1 for errors found)
     // is both fine, but a non-Java-exception combination is required.
-    println!("archive-tool verify completed (ok={}, output_len={})", ok, stdout.len());
+    println!(
+        "archive-tool verify completed (ok={}, output_len={})",
+        ok,
+        stdout.len()
+    );
 
     // dump <fragmentCountLimit>: Java's dump is interactive — it
     // calls `readContinueAnswer` after the fragment limit and again

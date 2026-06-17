@@ -151,8 +151,11 @@ mod tests {
         let term = 64 * 1024;
         let seg = 128 * 1024;
         let start = 64 * 1024 + 1000; // start_term_base = 64K
-        // Same term as start → base is the start's term base (64K).
-        assert_eq!(segment_file_base_position(start, start, term, seg), 64 * 1024);
+                                      // Same term as start → base is the start's term base (64K).
+        assert_eq!(
+            segment_file_base_position(start, start, term, seg),
+            64 * 1024
+        );
         // Advance one full segment from the start term base.
         assert_eq!(
             segment_file_base_position(start, 64 * 1024 + seg as i64, term, seg),
@@ -171,7 +174,7 @@ mod tests {
         // Positions near i64::MAX must not overflow the arithmetic.
         let term = 1 << 20; // 1 MiB
         let seg = 1 << 24; // 16 MiB
-        // Largest segment-aligned position below i64::MAX.
+                           // Largest segment-aligned position below i64::MAX.
         let seg_mask = (seg - 1) as i64;
         let aligned = i64::MAX - (i64::MAX & seg_mask) - seg as i64;
         // start at 0 → base position is `aligned` for any position in

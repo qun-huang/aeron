@@ -325,13 +325,14 @@ fn many_concurrent_recordings_and_replays_complete_byte_perfect() {
             },
             &format!("start_recording[{}]", i),
         );
-        let (code, sub_id) = await_response(
-            &mut client.poller,
-            &client.fs,
-            cor,
-            Duration::from_secs(10),
+        let (code, sub_id) =
+            await_response(&mut client.poller, &client.fs, cor, Duration::from_secs(10));
+        assert_eq!(
+            code,
+            ControlResponseCode::Ok,
+            "start_recording[{}] failed",
+            i
         );
-        assert_eq!(code, ControlResponseCode::Ok, "start_recording[{}] failed", i);
         subscription_ids.push(sub_id);
     }
     println!("saturation: {} recordings active", N_RECORDINGS);
@@ -386,12 +387,8 @@ fn many_concurrent_recordings_and_replays_complete_byte_perfect() {
                 },
                 "RecordingPosition",
             );
-            let (code, pos) = await_response(
-                &mut client.poller,
-                &client.fs,
-                cor,
-                Duration::from_secs(5),
-            );
+            let (code, pos) =
+                await_response(&mut client.poller, &client.fs, cor, Duration::from_secs(5));
             if code == ControlResponseCode::Ok {
                 last = pos;
                 if pos >= *target {
@@ -428,12 +425,7 @@ fn many_concurrent_recordings_and_replays_complete_byte_perfect() {
             },
             "pre-replay stop",
         );
-        let _ = await_response(
-            &mut client.poller,
-            &client.fs,
-            cor,
-            Duration::from_secs(5),
-        );
+        let _ = await_response(&mut client.poller, &client.fs, cor, Duration::from_secs(5));
     }
     // Give the conductor a moment to finalise stop_position in the
     // catalog.
@@ -473,7 +465,7 @@ fn many_concurrent_recordings_and_replays_complete_byte_perfect() {
 
     // Issue Replay for each recording.
     let mut replay_session_ids: Vec<i64> = Vec::new();
-    for i in 0..N_REPLAYS {
+    for (i, &replay_stream_id) in replay_stream_ids.iter().enumerate().take(N_REPLAYS) {
         let cor = client.next_cor();
         let channel = format!("aeron:ipc?term-length=1m|alias=sat-replay-{}", i);
         offer(
@@ -484,26 +476,22 @@ fn many_concurrent_recordings_and_replays_complete_byte_perfect() {
                 recording_id: i as i64,
                 position: 0,
                 length: -1,
-                replay_stream_id: replay_stream_ids[i],
+                replay_stream_id,
                 file_io_max_length: 0,
                 replay_token: 0,
                 replay_channel: channel,
             },
             &format!("Replay[{}]", i),
         );
-        let (code, rsid) = await_response(
-            &mut client.poller,
-            &client.fs,
-            cor,
-            Duration::from_secs(10),
-        );
+        let (code, rsid) =
+            await_response(&mut client.poller, &client.fs, cor, Duration::from_secs(10));
         assert_eq!(code, ControlResponseCode::Ok, "Replay[{}] failed", i);
         replay_session_ids.push(rsid);
     }
     println!("saturation: {} replays accepted", N_REPLAYS);
 
     // ---------- Phase 5: consume each replay ----------
-    let mut bytes_received = vec![0i64; N_REPLAYS];
+    let mut bytes_received = [0i64; N_REPLAYS];
     let s = Instant::now();
     while s.elapsed() < Duration::from_secs(60) {
         let mut done = 0;

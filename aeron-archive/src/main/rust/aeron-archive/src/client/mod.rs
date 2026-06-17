@@ -30,7 +30,9 @@ pub use aeron_archive::{AeronArchive, AeronArchiveContext};
 pub use archive_proxy::ArchiveProxy;
 pub use constants::*;
 pub use control_response_poller::{ControlResponseEvent, ControlResponsePoller};
-pub use credentials_supplier::{CredentialsSupplier, NullCredentialsSupplier, StaticCredentialsSupplier};
+pub use credentials_supplier::{
+    CredentialsSupplier, NullCredentialsSupplier, StaticCredentialsSupplier,
+};
 pub use recording_descriptor_poller::RecordingDescriptorPoller;
 pub use recording_events_poller::{RecordingEvent, RecordingEventsPoller};
 pub use recording_signal_poller::RecordingSignalPoller;

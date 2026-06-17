@@ -168,7 +168,7 @@ fn main() {
     // `aeron_archive::server::register_authenticator` before
     // `run_archive_server` to register custom names.
     if let Some(supplier) = prop("aeron.archive.authenticator.supplier") {
-        if let Some(auth) = aeron_archive::server::instantiate_authenticator(&supplier) {
+        if let Some(auth) = aeron_archive::server::instantiate_authenticator(supplier) {
             server.set_authenticator(auth);
             log::info!(
                 "archive-server: authenticator '{}' installed via registry",

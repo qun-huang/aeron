@@ -37,8 +37,7 @@ use aeron_archive::transport::{RusteronControlPublication, RusteronFragmentSourc
 use aeron_archive_codecs::messages::types::SourceLocation;
 use aeron_archive_codecs::messages::{
     ConnectRequest, ControlResponseCode, RecordingPositionRequest, ReplicateRequest2,
-    StopPositionRequest,
-    StartRecordingRequest, StopRecordingRequest,
+    StartRecordingRequest, StopPositionRequest, StopRecordingRequest,
 };
 use rusteron_client::{Aeron, AeronContext, IntoCString};
 
@@ -619,7 +618,10 @@ fn run_r2j(target_msgs: usize, bound: Option<i64>) -> (i64, i64) {
         data_stream,
         target_msgs,
     );
-    println!("repl r2j: src recorded {} bytes (bound={:?})", pub_pos, bound);
+    println!(
+        "repl r2j: src recorded {} bytes (bound={:?})",
+        pub_pos, bound
+    );
 
     let catchup_target = bound.unwrap_or(pub_pos);
 

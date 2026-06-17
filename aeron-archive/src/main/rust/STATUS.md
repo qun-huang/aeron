@@ -1,41 +1,63 @@
 # aeron-archive Rust port — status
 
-Last updated: 2026-05-16.
+Last updated: 2026-06-01.
 
-## Production-readiness status
+## Status: feature-complete vs. the audited issue list — NOT yet production-certified
+
+This port closes every tracked P0/P1/P2 item (see `aeron-open-issues.md`,
+all 22 marked done) with test coverage, and its wire/disk formats are
+byte-for-byte compatible with the Java archive. That is a strong
+milestone, **but it is not the same as "production ready."** The
+remaining hardening required before a production sign-off is enumerated
+below in **"What's NOT yet done"** and **"What it would take to call this
+production-ready"** — that section is the source of truth and this table
+must stay consistent with it. Do not describe the archive as
+production-ready until those items are closed.
 
 | Gate | Status |
 |---|---|
-| Wire & on-disk format compatibility | ✅ verified (Java → Rust corpus replay; archive-tool reads Rust dir) |
-| Default + Sample auth | ✅ |
-| Custom auth FQCNs | ❌ rejected at startup (use Java archive for custom RBAC) |
+| Wire & on-disk format compatibility | ✅ verified (Java → Rust corpus replay; archive-tool reads Rust dir; Java cluster recovery) |
+| Default + Sample auth | ✅ end-to-end (challenge/response + CredentialsSupplier) |
+| Custom auth | 🟡 Rust trait registry (`register_authenticator`); arbitrary **Java** FQCNs can't be class-loaded — use the Java archive for Java-class-based custom RBAC / multi-tenant / compliance deployments |
 | Config parity | ✅ every Java `aeron.archive.*` property either applied or explicitly rejected |
-| Panic-safety on runtime paths | ✅ catalog mmap reads bounds-checked; segment helpers bounds-checked |
+| Panic-safety on runtime paths | 🟡 catalog mmap + segment helpers bounds-checked; wire decoder NOT yet fuzzed against hostile input |
+| Error-code emission parity | ✅ typed codes emitted where Java emits them (UNKNOWN_REPLAY / EMPTY_RECORDING / INVALID_EXTENSION verified E2E) |
+| Status counters (`aeron-stat`) | ✅ RecordingPos + system/timing counters (type ids 100–112) published with Java-matching labels/keys |
 | SourceLocation LOCAL+UDP → spy | ✅ |
 | Production-mode lockdown | ✅ `aeron.archive.production.mode=true` refuses embedded driver |
-| Crash recovery matrix | ✅ 5 kill scenarios (mid-recording, segment rollover, truncate, purge, detach) |
+| Crash recovery matrix | 🟡 5 kill scenarios (mid-recording, segment rollover, truncate, purge, detach); disk-full-mid-fsync / torn-write-at-offset / true power-loss NOT covered |
 | Replay-side CRC verification | ✅ wired (record-side fix surfaced `FRAME_SESSION_ID_OFFSET` bug) |
 | 30-min soak @ 80 MiB/s | ✅ 0 leaks, exact pub==archive |
-| Multi-hour soak | 🟡 2-hour run validated; full pre-EEP soak operator-driven |
-| Observability counters | ✅ `ArchiveCounters` periodically logged by `archive-server` (`AERON_ARCHIVE_COUNTERS_LOG_INTERVAL_SECS`) |
-| CI integration | ✅ `.github/workflows/ci-rust.yml` (per-PR) + `ci-low-cadence.yml` slow gate |
+| At-scale / multi-day soak | ❌ not run (small-data tests only; TB-scale + thousands of recordings unproven) |
+| Unknown control requests | 🟡 currently `send_generic_ok` fallback — must be hardened to reject before sign-off |
+| C/C++ gtest suites vs. Rust archive | ❌ not wired (drop-in `TestRustArchive.h` present; CMake wiring pending) |
+| CI integration | ❌ disabled on `native-aeron-archive` (workflows renamed in `05d76557d5`); must be re-enabled before sign-off |
+| `cargo fmt --all --check` / `clippy --workspace --all-targets -D warnings` | ✅ clean (as of f60c507397 + this hygiene pass) |
 
 ## Summary
 
 ```
-$ cargo test --workspace --features aeron-archive/rusteron-transport
-202 default tests, 0 failures.
+$ cargo test --features aeron-archive/rusteron-transport --lib
+211 lib + 36 codec unit tests, 0 failures.
 
-$ cargo test --workspace --features aeron-archive/rusteron-transport \
-    -- --ignored --test-threads=1
-39 ignored system tests, 0 failures.
+$ cargo test --features aeron-archive/rusteron-transport \
+    --test <system_*> -- --ignored --test-threads=1
+all system suites pass over a live Aeron media driver (record/replay,
+replication incl. live-merge + under-loss, recording signals,
+catalog corruption, kill recovery, saturation, full protocol, auth,
+response-mode E2E, archive-tool interop, cluster snapshot recovery,
+error codes, archive counters), 0 failures.
 
 $ cargo clippy --workspace --all-targets \
     --features aeron-archive/rusteron-transport -- -D warnings
-0 warnings, 0 errors.
+0 warnings, 0 errors  (verified 2026-06-01).
 
 $ cargo fmt --all --check
-clean.
+clean  (verified 2026-06-01).
+
+NOTE: CI is currently DISABLED on the native-aeron-archive branch
+(workflows renamed in 05d76557d5); the numbers above are from local runs
+and must be re-confirmed by re-enabled CI before any production sign-off.
 
 (Older numbers from 2026-05-08, kept for trend tracking:)
 

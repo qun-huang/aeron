@@ -186,7 +186,9 @@ fn server_emits_typed_error_codes() {
     server.await_mark();
 
     let aeron_ctx = AeronContext::new().unwrap();
-    aeron_ctx.set_dir(&aeron_dir.clone().into_c_string()).unwrap();
+    aeron_ctx
+        .set_dir(&aeron_dir.clone().into_c_string())
+        .unwrap();
     let aeron = Aeron::new(&aeron_ctx).unwrap();
     aeron.start().unwrap();
 
@@ -236,7 +238,10 @@ fn server_emits_typed_error_codes() {
         "expected UNKNOWN_REPLAY(6), got code={} msg={:?}",
         r.relevant_id, r.error_message
     );
-    println!("stop_replay(unknown) -> UNKNOWN_REPLAY ({:?})", r.error_message);
+    println!(
+        "stop_replay(unknown) -> UNKNOWN_REPLAY ({:?})",
+        r.error_message
+    );
 
     // ---- Record a little data so we have a stopped, non-empty recording ----
     let data_channel = "aeron:ipc?term-length=64k|alias=err-data";
@@ -296,7 +301,10 @@ fn server_emits_typed_error_codes() {
                 break;
             }
         }
-        assert!(s.elapsed() < Duration::from_secs(15), "recording never caught up");
+        assert!(
+            s.elapsed() < Duration::from_secs(15),
+            "recording never caught up"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 
@@ -362,7 +370,10 @@ fn server_emits_typed_error_codes() {
         "expected EMPTY_RECORDING(15), got code={} msg={:?}",
         r.relevant_id, r.error_message
     );
-    println!("replay(at stop_pos={}) -> EMPTY_RECORDING ({:?})", stop_pos, r.error_message);
+    println!(
+        "replay(at stop_pos={}) -> EMPTY_RECORDING ({:?})",
+        stop_pos, r.error_message
+    );
 
     // ---- INVALID_EXTENSION: extend the stopped recording 0 (term=64k)
     // with a channel whose term-length is 1m. The same stream id is used
@@ -427,7 +438,10 @@ fn server_emits_typed_error_codes() {
                         "expected INVALID_EXTENSION(9), got code={} msg={:?}",
                         rr.relevant_id, rr.error_message
                     );
-                    println!("extend(term mismatch) -> INVALID_EXTENSION ({:?})", rr.error_message);
+                    println!(
+                        "extend(term mismatch) -> INVALID_EXTENSION ({:?})",
+                        rr.error_message
+                    );
                     got_invalid = true;
                 }
             }

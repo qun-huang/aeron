@@ -99,7 +99,13 @@ struct AuthOutcome {
 /// everything down on exit.
 fn with_archive<F>(use_sample_auth: bool, f: F)
 where
-    F: FnOnce(&RusteronControlPublication, &RusteronFragmentSource, &mut ControlResponsePoller, i64, &str),
+    F: FnOnce(
+        &RusteronControlPublication,
+        &RusteronFragmentSource,
+        &mut ControlResponsePoller,
+        i64,
+        &str,
+    ),
 {
     let now = Aeron::epoch_clock();
     let aeron_dir = format!("/tmp/aeron-auth-{}", now);
@@ -166,7 +172,9 @@ where
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(std::fs::metadata(&mark).map(|m| m.len() >= MARK_HEADER_LEN).unwrap_or(false));
+    assert!(std::fs::metadata(&mark)
+        .map(|m| m.len() >= MARK_HEADER_LEN)
+        .unwrap_or(false));
 
     let actx = AeronContext::new().unwrap();
     actx.set_dir(&aeron_dir.clone().into_c_string()).unwrap();
@@ -393,7 +401,10 @@ fn sample_auth_challenges_and_then_accepts() {
             r.error_message
         );
         assert!(r.relevant_id > 0);
-        println!("auth(admin:adminC + admin:CSadmin) → OK cs_id={}", r.relevant_id);
+        println!(
+            "auth(admin:adminC + admin:CSadmin) → OK cs_id={}",
+            r.relevant_id
+        );
     });
 }
 
@@ -435,16 +446,16 @@ fn sample_auth_rejects_bad_credentials() {
 #[ignore = "spawns 1 driver + 1 archive with SampleAuthenticator; exercises AeronArchive::connect"]
 fn aeron_archive_connect_drives_credentials_supplier_handshake() {
     with_archive(true, |cp, fs, _poller, cor_seed, response_channel| {
-        let mut ctx = AeronArchiveContext::default();
-        ctx.control_session_id = 0;
+        let ctx = AeronArchiveContext {
+            control_session_id: 0,
+            ..Default::default()
+        };
         let mut archive = AeronArchive::new(cp, fs, ctx);
         // Seed the next-correlation-id so the connect's cor_id matches the
         // scaffold's expectations (1) — the harness reserves a fresh range.
         let _ = cor_seed; // semantic compatibility w/ other tests' shape
-        let supplier = StaticCredentialsSupplier::new(
-            b"admin:adminC".to_vec(),
-            b"admin:CSadmin".to_vec(),
-        );
+        let supplier =
+            StaticCredentialsSupplier::new(b"admin:adminC".to_vec(), b"admin:CSadmin".to_vec());
         let cs_id = archive
             .connect(
                 response_channel,
@@ -454,7 +465,11 @@ fn aeron_archive_connect_drives_credentials_supplier_handshake() {
                 supplier,
             )
             .expect("AeronArchive::connect failed");
-        assert!(cs_id > 0, "expected positive controlSessionId, got {}", cs_id);
+        assert!(
+            cs_id > 0,
+            "expected positive controlSessionId, got {}",
+            cs_id
+        );
         println!(
             "AeronArchive::connect (admin:adminC + admin:CSadmin) -> OK cs_id={}",
             cs_id
@@ -479,7 +494,10 @@ fn aeron_archive_connect_with_null_credentials_supplier() {
             )
             .expect("AeronArchive::connect (null supplier) failed");
         assert!(cs_id > 0);
-        println!("AeronArchive::connect (NullCredentialsSupplier) -> OK cs_id={}", cs_id);
+        println!(
+            "AeronArchive::connect (NullCredentialsSupplier) -> OK cs_id={}",
+            cs_id
+        );
         archive.close().expect("close_session should succeed");
     });
 }
@@ -508,7 +526,10 @@ fn null_auth_accepts_any_credentials() {
             r.code,
             r.error_message
         );
-        assert!(r.challenge.is_none(), "no challenge expected without sample auth");
+        assert!(
+            r.challenge.is_none(),
+            "no challenge expected without sample auth"
+        );
         assert!(r.relevant_id > 0);
     });
 }

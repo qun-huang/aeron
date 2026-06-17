@@ -200,7 +200,9 @@ fn archive_system_counters_published_and_live() {
     server.await_mark();
 
     let aeron_ctx = AeronContext::new().unwrap();
-    aeron_ctx.set_dir(&aeron_dir.clone().into_c_string()).unwrap();
+    aeron_ctx
+        .set_dir(&aeron_dir.clone().into_c_string())
+        .unwrap();
     let aeron = Aeron::new(&aeron_ctx).unwrap();
     aeron.start().unwrap();
 
@@ -343,7 +345,10 @@ fn archive_system_counters_published_and_live() {
                 break;
             }
         }
-        assert!(s.elapsed() < Duration::from_secs(15), "recording never went live");
+        assert!(
+            s.elapsed() < Duration::from_secs(15),
+            "recording never went live"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 
@@ -394,7 +399,12 @@ fn archive_system_counters_published_and_live() {
         },
     );
     let rr = await_resp(&mut poller, &src, 200, Duration::from_secs(5)).expect("replay resp");
-    assert_eq!(rr.code, ControlResponseCode::Ok, "replay should start: {:?}", rr.error_message);
+    assert_eq!(
+        rr.code,
+        ControlResponseCode::Ok,
+        "replay should start: {:?}",
+        rr.error_message
+    );
     // Drain a few replayed fragments so the reader actually runs.
     let replay_src = RusteronFragmentSource::new(replay_sub);
     let s = Instant::now();

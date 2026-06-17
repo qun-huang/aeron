@@ -88,10 +88,7 @@ fn java_cluster_uses_rust_archive_end_to_end() {
     // memberId,ingressEndpoint,consensusEndpoint,logEndpoint,catchupEndpoint,archiveControlEndpoint
     let member_endpoints = format!(
         "0,{},localhost:{},localhost:{},localhost:{},localhost:0",
-        ingress_endpoint,
-        consensus_port,
-        log_port,
-        consensus_control_port,
+        ingress_endpoint, consensus_port, log_port, consensus_control_port,
     );
 
     // ---- Driver ----
@@ -120,7 +117,10 @@ fn java_cluster_uses_rust_archive_end_to_end() {
         .arg(format!("-Daeron.dir={}", aeron_dir))
         .arg(format!("-Daeron.archive.dir={}", archive_dir))
         .arg(format!("-Daeron.archive.mark.file.dir={}", archive_dir))
-        .arg(format!("-Daeron.archive.control.channel={}", archive_control))
+        .arg(format!(
+            "-Daeron.archive.control.channel={}",
+            archive_control
+        ))
         .arg(format!(
             "-Daeron.archive.control.stream.id={}",
             archive_control_stream_id
@@ -164,7 +164,10 @@ fn java_cluster_uses_rust_archive_end_to_end() {
         .arg(format!("-Daeron.dir={}", aeron_dir))
         .arg(format!("-Dcluster.dir={}", cluster_dir))
         .arg(format!("-Dcluster.archive.dir={}", archive_dir))
-        .arg(format!("-Daeron.archive.control.channel={}", archive_control))
+        .arg(format!(
+            "-Daeron.archive.control.channel={}",
+            archive_control
+        ))
         .arg(format!(
             "-Daeron.archive.control.stream.id={}",
             archive_control_stream_id
@@ -177,7 +180,10 @@ fn java_cluster_uses_rust_archive_end_to_end() {
             "-Daeron.archive.control.response.stream.id={}",
             archive_response_stream_id
         ))
-        .arg(format!("-Dcluster.replication.channel={}", replication_channel))
+        .arg(format!(
+            "-Dcluster.replication.channel={}",
+            replication_channel
+        ))
         .arg(format!("-Dcluster.ingress.endpoint={}", ingress_endpoint))
         .arg(format!("-Dcluster.log.channel={}", log_channel))
         .arg(format!("-Dcluster.member.endpoints={}", member_endpoints))
@@ -196,7 +202,7 @@ fn java_cluster_uses_rust_archive_end_to_end() {
 
     // Tee stderr to test stderr in a background thread.
     let _stderr_thread = std::thread::spawn(move || {
-        for line in stderr_reader.lines().flatten() {
+        for line in stderr_reader.lines().map_while(Result::ok) {
             eprintln!("[java stderr] {}", line);
         }
     });
@@ -208,7 +214,7 @@ fn java_cluster_uses_rust_archive_end_to_end() {
     let mut snapshot_recovered = false;
     let mut post_recovery_echoes = 0;
     let mut seen_ok = false;
-    for line in reader.lines().flatten() {
+    for line in reader.lines().map_while(Result::ok) {
         println!("[java stdout] {}", line);
         if line.contains("CLUSTER ready") {
             ready_seen += 1;
@@ -237,7 +243,11 @@ fn java_cluster_uses_rust_archive_end_to_end() {
     let _ = std::fs::remove_dir_all(&cluster_dir);
     let _ = std::fs::remove_dir_all(&aeron_dir);
 
-    assert!(status.success(), "Java cluster exited non-zero: {:?}", status);
+    assert!(
+        status.success(),
+        "Java cluster exited non-zero: {:?}",
+        status
+    );
     assert!(
         ready_seen >= 2,
         "expected `CLUSTER ready` twice (phase-1 + phase-2); got {}",
@@ -249,10 +259,7 @@ fn java_cluster_uses_rust_archive_end_to_end() {
         messages_echoed
     );
     assert!(snapshot_completed, "snapshot toggle never completed");
-    assert!(
-        first_phase_done,
-        "phase-1 didn't print `first phase done`"
-    );
+    assert!(first_phase_done, "phase-1 didn't print `first phase done`");
     assert!(
         snapshot_recovered,
         "phase-2 service onStart never received a snapshot image (recovery did not happen)"
@@ -266,7 +273,11 @@ fn java_cluster_uses_rust_archive_end_to_end() {
     assert!(seen_ok, "Java cluster did not print final `CLUSTER ok`");
     println!(
         "cluster-with-rust-archive: phases={} echoed={} snapshot={} recovered={} post={} ok={}",
-        ready_seen, messages_echoed, snapshot_completed, snapshot_recovered, post_recovery_echoes,
+        ready_seen,
+        messages_echoed,
+        snapshot_completed,
+        snapshot_recovered,
+        post_recovery_echoes,
         seen_ok
     );
 }

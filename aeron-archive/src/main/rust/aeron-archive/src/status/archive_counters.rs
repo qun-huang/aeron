@@ -151,11 +151,29 @@ mod tests {
 
     #[test]
     fn recorder_replayer_names_match_java() {
-        assert_eq!(ARCHIVE_RECORDER_MAX_WRITE_TIME_NAME, "archive-recorder max write time in ns");
-        assert_eq!(ARCHIVE_RECORDER_TOTAL_WRITE_BYTES_NAME, "archive-recorder total write bytes");
-        assert_eq!(ARCHIVE_RECORDER_TOTAL_WRITE_TIME_NAME, "archive-recorder total write time in ns");
-        assert_eq!(ARCHIVE_REPLAYER_MAX_READ_TIME_NAME, "archive-replayer max read time in ns");
-        assert_eq!(ARCHIVE_REPLAYER_TOTAL_READ_BYTES_NAME, "archive-replayer total read bytes");
-        assert_eq!(ARCHIVE_REPLAYER_TOTAL_READ_TIME_NAME, "archive-replayer total read time in ns");
+        assert_eq!(
+            ARCHIVE_RECORDER_MAX_WRITE_TIME_NAME,
+            "archive-recorder max write time in ns"
+        );
+        assert_eq!(
+            ARCHIVE_RECORDER_TOTAL_WRITE_BYTES_NAME,
+            "archive-recorder total write bytes"
+        );
+        assert_eq!(
+            ARCHIVE_RECORDER_TOTAL_WRITE_TIME_NAME,
+            "archive-recorder total write time in ns"
+        );
+        assert_eq!(
+            ARCHIVE_REPLAYER_MAX_READ_TIME_NAME,
+            "archive-replayer max read time in ns"
+        );
+        assert_eq!(
+            ARCHIVE_REPLAYER_TOTAL_READ_BYTES_NAME,
+            "archive-replayer total read bytes"
+        );
+        assert_eq!(
+            ARCHIVE_REPLAYER_TOTAL_READ_TIME_NAME,
+            "archive-replayer total read time in ns"
+        );
     }
 }

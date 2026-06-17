@@ -98,9 +98,16 @@ archive. The Rust port honours only:
 - The Java sample (`*Sample*Supplier`) — wired to
   `SampleAuthenticator`, intended for test rigs only. **Do not
   enable in production** — it ships a hard-coded credential pair.
-- Any other authenticator FQCN: rejected at startup with a clear
-  error (use `aeron.archive.unsupported.properties.allow=true` only
-  for gradual rollout / non-prod).
+- A custom **Rust** authenticator registered before startup via
+  `aeron_archive::server::register_authenticator(name, builder)` —
+  the supplier name then resolves through that registry. This is the
+  supported extension path for embedders.
+- Any other (unregistered) authenticator FQCN — including arbitrary
+  **Java** authenticator classes, which cannot be class-loaded by the
+  Rust runtime: rejected at startup with a clear error (use
+  `aeron.archive.unsupported.properties.allow=true` only for gradual
+  rollout / non-prod). For Java-class-based custom auth, run the Java
+  archive.
 
 ### Authorisation
 
